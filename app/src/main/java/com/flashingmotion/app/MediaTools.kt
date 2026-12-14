@@ -30,17 +30,28 @@ const val FREEZE_MAX_MS = 6000L
  * Must be called on the main thread; so is [onResult], with null on failure.
  */
 fun makeFreeze(context: Context, uri: String, atMs: Long, onResult: (Uri?) -> Unit) {
-    val image = mediaFile(context, "png")
-    val output = mediaFile(context, "mp4")
-    try {
+    val frame = runCatching {
         val retriever = MediaMetadataRetriever()
-        val frame = try {
+        try {
             retriever.setDataSource(context, Uri.parse(uri))
             retriever.getFrameAtTime(atMs * 1000, MediaMetadataRetriever.OPTION_CLOSEST)
         } finally {
             retriever.release()
-        } ?: error("no frame")
-        image.outputStream().use { frame.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        }
+    }.getOrNull()
+    if (frame == null) onResult(null) else makeStill(context, frame, onResult)
+}
+
+/** Encodes a picture as a silent video of [FREEZE_MAX_MS]. Same threading as [makeFreeze]. */
+fun makeStill(context: Context, picture: Bitmap, onResult: (Uri?) -> Unit) {
+    val image = mediaFile(context, "png")
+    val output = mediaFile(context, "mp4")
+    try {
+        // Encoders want sizes that are multiples of 16.
+        val width = (picture.width / 16 * 16).coerceAtLeast(16)
+        val height = (picture.height / 16 * 16).coerceAtLeast(16)
+        val even = Bitmap.createScaledBitmap(picture, width, height, true)
+        image.outputStream().use { even.compress(Bitmap.CompressFormat.PNG, 100, it) }
 
         val media = MediaItem.Builder().setUri(Uri.fromFile(image)).setImageDurationMs(FREEZE_MAX_MS).build()
         val item = EditedMediaItem.Builder(media).setDurationUs(FREEZE_MAX_MS * 1000).setFrameRate(30).build()

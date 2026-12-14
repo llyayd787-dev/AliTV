@@ -32,6 +32,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -98,7 +99,8 @@ fun Timeline(
     onMoveSound: (SoundItem) -> Unit,
     onMusic: () -> Unit,
     onAdd: () -> Unit,
-    beats: List<Long>
+    beats: List<Long>,
+    onTransition: (Int) -> Unit
 ) {
     val scroll = rememberScrollState()
     val pxPerMs = with(LocalDensity.current) { dpPerSecond.dp.toPx() } / 1000f
@@ -130,10 +132,29 @@ fun Timeline(
             Row(Modifier.fillMaxSize().horizontalScroll(scroll)) {
                 Spacer(Modifier.width(half))
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(Modifier.height(60.dp)) {
-                        project.clips.forEachIndexed { i, clip ->
-                            key(clip.id) {
-                                ClipBlock(clip, i == selected, dpPerSecond, { onSelectClip(i) }, onTrim)
+                    Box(Modifier.height(60.dp)) {
+                        Row(Modifier.fillMaxHeight()) {
+                            project.clips.forEachIndexed { i, clip ->
+                                key(clip.id) {
+                                    ClipBlock(clip, i == selected, dpPerSecond, { onSelectClip(i) }, onTrim)
+                                }
+                            }
+                        }
+                        // The button between two clips that opens the transitions.
+                        for (i in 1 until project.clips.size) {
+                            val transition = project.clips[i].transition
+                            Box(
+                                Modifier.offset(x = width(project.startOf(i)) - 13.dp, y = 17.dp)
+                                    .size(26.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (transition == Transition.NONE) Color.White else Accent)
+                                    .clickable { onTransition(i) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    transition.icon, fontSize = 16.sp, fontWeight = FontWeight.Black,
+                                    color = if (transition == Transition.NONE) Color.Black else Color.White
+                                )
                             }
                         }
                     }

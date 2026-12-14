@@ -44,8 +44,33 @@ enum class Ratio(val label: String, val width: Int, val height: Int) {
     PORTRAIT("4:5", 1080, 1350)
 }
 
-enum class Transition(val label: String) {
-    NONE("بدون"), FADE("تلاشي"), FLASH("فلاش"), ZOOM("زوم"), SLIDE("انزلاق"), SPIN("دوران")
+/**
+ * How one clip turns into the next. [black] and [white] say which solid layer it needs;
+ * [fromPrevious] ones keep the last picture of the outgoing clip on screen while the new one arrives.
+ */
+enum class Transition(
+    val label: String,
+    val icon: String,
+    val black: Boolean = false,
+    val white: Boolean = false,
+    val fromPrevious: Boolean = false
+) {
+    NONE("بدون", "+"),
+    ZOOM("زوم", "⊕"),
+    ZOOM_BIG("زوم مكبر", "◉"),
+    ZOOM_OUT("زوم للخارج", "⊖"),
+    FLASH("فلاش", "⚡", white = true),
+    FLASH_BIG("فلاش مكبر", "✺", white = true),
+    FADE("تلاشي لأسود", "◐", black = true),
+    DISSOLVE("مزج", "◍", fromPrevious = true),
+    SLIDE("انزلاق", "➜"),
+    PUSH("دفع", "⇆", fromPrevious = true),
+    UP("صعود", "⇧", fromPrevious = true),
+    WIPE("مسح", "▐", fromPrevious = true),
+    CIRCLE("دائرة", "○", fromPrevious = true),
+    SPIN("دوران", "↻"),
+    SHAKE("ضربة", "≋", white = true),
+    GLITCH("Glitch", "▚", white = true)
 }
 
 enum class Fx(val label: String) {
@@ -123,7 +148,8 @@ data class Clip(
     val keyframes: List<Keyframe> = emptyList(),
     val fadeInMs: Long = 0,
     val fadeOutMs: Long = 0,
-    val look: Look = Look()
+    val look: Look = Look(),
+    val transitionMs: Long = 600
 ) {
     /** Duration on the timeline, after speed. */
     val durationMs: Long get() = ((endMs - startMs) / speed).toLong().coerceAtLeast(1L)
@@ -241,6 +267,7 @@ private fun lookFrom(o: JSONObject?): Look = if (o == null) Look() else Look(
 )
 
 private fun Clip.toJson() = JSONObject()
+    .put("transitionMs", transitionMs)
     .put("look", look.toJson())
     .put("id", id).put("uri", uri).put("source", sourceMs).put("start", startMs).put("end", endMs)
     .put("speed", speed.toDouble()).put("volume", volume.toDouble()).put("filter", filter.name)
@@ -271,7 +298,8 @@ private fun clipFrom(o: JSONObject) = Clip(
         Keyframe(it.getLong("at"), it.float("scale", 1f), it.float("x"), it.float("y"), it.float("rotation"))
     },
     fadeInMs = o.optLong("fadeIn"), fadeOutMs = o.optLong("fadeOut"),
-    look = lookFrom(o.optJSONObject("look"))
+    look = lookFrom(o.optJSONObject("look")),
+    transitionMs = o.optLong("transitionMs", 600)
 )
 
 private fun pathToJson(path: List<TrackPoint>) =

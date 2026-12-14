@@ -3,6 +3,9 @@ package com.flashingmotion.app
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Path
+import android.media.MediaMetadataRetriever
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.util.LruCache
@@ -13,100 +16,12 @@ import android.graphics.Typeface
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
-import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.min
-import kotlin.math.sin
 
 /* Everything that changes over time lives here, so the preview and the export always agree. */
 
-const val TRANSITION_MS = 350L
 const val SIGNATURE = "✦ Flashing Motion"
-
-data class Frame(
-    val scale: Float = 1f,
-    val x: Float = 0f,
-    val y: Float = 0f,
-    val rotation: Float = 0f,
-    val white: Float = 0f,
-    val black: Float = 0f
-)
-
-fun keyframeAt(keys: List<Keyframe>, at: Long): Keyframe {
-    if (keys.isEmpty()) return Keyframe(at)
-    val next = keys.indexOfFirst { it.at >= at }
-    if (next == 0) return keys.first()
-    if (next < 0) return keys.last()
-    val a = keys[next - 1]
-    val b = keys[next]
-    val raw = (at - a.at).toFloat() / (b.at - a.at).coerceAtLeast(1)
-    val t = raw * raw * (3 - 2 * raw)
-    fun mix(from: Float, to: Float) = from + (to - from) * t
-    return Keyframe(at, mix(a.scale, b.scale), mix(a.x, b.x), mix(a.y, b.y), mix(a.rotation, b.rotation))
-}
-
-fun frameAt(project: Project, ms: Long): Frame {
-    if (project.clips.isEmpty()) return Frame()
-    val i = project.indexAt(ms)
-    val clip = project.clips[i]
-    val local = (ms - project.startOf(i)).coerceAtLeast(0)
-    val key = keyframeAt(clip.keyframes, clip.startMs + (local * clip.speed).toLong())
-    var scale = key.scale
-    var x = key.x
-    var y = key.y
-    var rotation = key.rotation
-    var white = 0f
-    var black = 0f
-
-    when (clip.fx) {
-        Fx.NONE -> Unit
-        Fx.SHAKE -> {
-            scale *= 1.06f
-            x += 0.015f * sin(local * 0.09f)
-            y += 0.012f * cos(local * 0.13f)
-        }
-        Fx.PULSE -> {
-            val left = 1f - (local % 500) / 500f
-            scale *= 1f + 0.09f * left * left * left
-        }
-        Fx.GLITCH -> if (local % 700 < 160) {
-            val step = local / 40
-            scale *= 1.08f
-            x += if (step % 2 == 0L) 0.035f else -0.03f
-            if (step % 3 == 0L) white = 0.12f
-        }
-        Fx.KENBURNS -> scale *= 1f + 0.18f * (local.toFloat() / clip.durationMs).coerceIn(0f, 1f)
-    }
-
-    if (local < TRANSITION_MS) {
-        val left = 1f - local.toFloat() / TRANSITION_MS
-        val ease = left * left
-        when (clip.transition) {
-            Transition.NONE -> Unit
-            Transition.FADE -> black = left
-            Transition.FLASH -> white = left
-            Transition.ZOOM -> scale *= 1f + 0.35f * ease
-            Transition.SLIDE -> x += ease
-            Transition.SPIN -> {
-                rotation += 90f * ease
-                scale *= 1f + 0.8f * ease
-            }
-        }
-    }
-    // A fade also darkens the end of the clip before it.
-    val remaining = project.startOf(i) + clip.durationMs - ms
-    if (project.clips.getOrNull(i + 1)?.transition == Transition.FADE && remaining < TRANSITION_MS) {
-        black = maxOf(black, 1f - remaining.coerceAtLeast(0).toFloat() / TRANSITION_MS)
-    }
-    return Frame(scale, x, y, rotation, white, black)
-}
-
-/** Volume multiplier for fade in / fade out at [ms] inside a span of [totalMs]. */
-fun fadeGain(ms: Long, totalMs: Long, fadeInMs: Long, fadeOutMs: Long): Float {
-    var gain = 1f
-    if (fadeInMs > 0) gain = min(gain, ms.toFloat() / fadeInMs)
-    if (fadeOutMs > 0) gain = min(gain, (totalMs - ms).toFloat() / fadeOutMs)
-    return gain.coerceIn(0f, 1f)
-}
 
 /** 4x5 colour matrix (offsets in 0..1) for the clip's filter followed by its manual grading. */
 fun colorMatrix(clip: Clip): FloatArray {
@@ -161,8 +76,57 @@ fun loadImage(context: Context, uri: String): Bitmap? = images.get(uri) ?: runCa
     }
 }.getOrNull()?.also { images.put(uri, it) }
 
+private val lastFrames = LruCache<String, Bitmap>(6)
+
+/** The last picture a clip shows. Slow the first time, so the preview loads it ahead on a background thread. */
+fun lastFrame(context: Context, clip: Clip): Bitmap? {
+    val at = (clip.endMs - 40).coerceAtLeast(clip.startMs)
+    val key = "${clip.uri}@$at"
+    return lastFrames.get(key) ?: runCatching {
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(context, Uri.parse(clip.uri))
+            r.getScaledFrameAtTime(at * 1000, MediaMetadataRetriever.OPTION_CLOSEST, 1280, 1280)
+        } finally {
+            r.release()
+        }
+    }.getOrNull()?.also { lastFrames.put(key, it) }
+}
+
+/** Draws the outgoing picture of a transition over the incoming video. */
+private fun drawOutgoing(context: Context, canvas: Canvas, w: Float, h: Float, project: Project, ms: Long) {
+    val frame = frameAt(project, ms)
+    val p = frame.progress
+    if (p < 0f) return
+    val index = project.indexAt(ms)
+    val previous = project.clips.getOrNull(index - 1) ?: return
+    val bitmap = lastFrame(context, previous) ?: return
+    val matrix = colorMatrix(previous)
+    for (row in 0..3) matrix[row * 5 + 4] *= 255f
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    paint.colorFilter = ColorMatrixColorFilter(matrix)
+    val k = maxOf(w / bitmap.width, h / bitmap.height)
+    val bw = bitmap.width * k
+    val bh = bitmap.height * k
+    val target = RectF((w - bw) / 2, (h - bh) / 2, (w + bw) / 2, (h + bh) / 2)
+
+    canvas.save()
+    canvas.clipRect(0f, 0f, w, h)
+    when (project.clips[index].transition) {
+        Transition.DISSOLVE -> paint.alpha = ((1 - p) * 255).toInt()
+        Transition.PUSH -> canvas.translate(-w * p, 0f)
+        Transition.UP -> canvas.translate(0f, -h * p)
+        Transition.WIPE -> canvas.clipRect(w * p, 0f, w, h)
+        Transition.CIRCLE -> canvas.clipOutPath(Path().apply { addCircle(w / 2, h / 2, hypot(w, h) / 2 * p, Path.Direction.CW) })
+        else -> Unit
+    }
+    canvas.drawBitmap(bitmap, null, target, paint)
+    canvas.restore()
+}
+
 /** Draws every layer above the video: pictures, texts and the signature. */
 fun drawLayers(context: Context, canvas: Canvas, w: Float, h: Float, project: Project, ms: Long, signature: Boolean) {
+    drawOutgoing(context, canvas, w, h, project, ms)
     for (item in project.images) {
         if (ms < item.startMs || ms >= item.endMs) continue
         val bitmap = loadImage(context, item.uri) ?: continue

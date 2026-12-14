@@ -48,6 +48,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 import kotlin.math.abs
 
 fun formatTime(ms: Long): String = "%02d:%02d.%d".format(ms / 60000, ms / 1000 % 60, ms % 1000 / 100)
@@ -98,6 +100,7 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
     var removeImage by remember { mutableStateOf<String?>(null) }
     var language by remember { mutableStateOf("ar-IQ") }
     var script by remember { mutableStateOf<String?>(null) }
+    var transitionId by remember { mutableStateOf<String?>(null) }
     var showExport by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf<Int?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -268,6 +271,14 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
         seek(position)
     }
 
+    LaunchedEffect(project.clips) {
+        withContext(Dispatchers.IO) {
+            project.clips.forEachIndexed { i, c ->
+                if (c.transition.fromPrevious && i > 0) lastFrame(context, project.clips[i - 1])
+            }
+        }
+    }
+
     LaunchedEffect(project.music, project.musicStartMs) {
         val music = project.music
         if (music == null) musicPlayer.clearMediaItems()
@@ -338,15 +349,25 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
         runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
     }
 
+    suspend fun photoClip(uri: Uri): Clip? {
+        val picture = withContext(Dispatchers.IO) { loadImage(context, uri.toString()) } ?: return null
+        val video = suspendCoroutine<Uri?> { continuation -> makeStill(context, picture) { continuation.resume(it) } }
+        return video?.let { Clip(uri = it.toString(), sourceMs = FREEZE_MAX_MS, startMs = 0, endMs = 3000) }
+    }
     val pickVideos = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         scope.launch {
-            val added = withContext(Dispatchers.IO) {
-                uris.mapNotNull { uri ->
-                    take(uri)
+            val added = ArrayList<Clip>()
+            uris.forEachIndexed { i, uri ->
+                take(uri)
+                busy = "جارٍ الإضافة ${i + 1}/${uris.size}"
+                val clip = if (context.contentResolver.getType(uri)?.startsWith("image/") == true) photoClip(uri)
+                else withContext(Dispatchers.IO) {
                     val d = videoDuration(context, uri)
                     if (d < 200) null else Clip(uri = uri.toString(), sourceMs = d, startMs = 0, endMs = d)
                 }
+                if (clip != null) added.add(clip)
             }
+            busy = null
             change(project.copy(clips = project.clips + added))
             if (added.size < uris.size) message = "تعذر فتح بعض الملفات"
         }
@@ -555,6 +576,12 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
         if (it) autoCaptions() else message = "خدمة التعرف على الكلام تحتاج إذن الميكروفون"
     }
 
+    /** Plays the cut before clip [index] so the chosen transition can be seen. */
+    fun previewCut(index: Int, length: Long) {
+        seek((project.startOf(index) - length / 2 - 500).coerceAtLeast(0L))
+        player.play()
+    }
+
     fun split() {
         val i = project.indexAt(position)
         val c = project.clips.getOrNull(i) ?: return
@@ -717,8 +744,15 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
             },
             onMoveSound = { updateSound(it) },
             onMusic = { panel = Panel.AUDIO },
-            onAdd = { pickVideos.launch(arrayOf("video/*")) },
-            beats = beatTimes
+            onAdd = { pickVideos.launch(arrayOf("video/*", "image/*")) },
+            beats = beatTimes,
+            onTransition = {
+                commitText()
+                player.pause()
+                transitionId = project.clips.getOrNull(it)?.id
+                panel = Panel.TRANSITION
+                seek(project.startOf(it))
+            }
         )
 
         if (panel != Panel.NONE) {
@@ -780,18 +814,43 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
                         Text("للتحريك: ضع نقطة، حرّك المؤشر، ثم غيّر القيم.", fontSize = 12.sp, color = Color.Gray)
                     }
 
-                    Panel.TRANSITION -> clip?.let { c ->
-                        Text("انتقال بداية هذا المقطع", fontSize = 12.sp, color = Color.Gray)
-                        Chips(Transition.entries, c.transition, { it.label }) {
-                            update(c.copy(transition = it))
-                            player.pause()
-                            seek(project.startOf(selected))
+                    Panel.TRANSITION -> {
+                        val index = shown.clips.indexOfFirst { it.id == transitionId }
+                        if (index < 1) Text("أضف مقطعين ثم اضغط زر + بينهما", color = Color.Gray)
+                        else {
+                            val c = shown.clips[index]
+                            Text("الانتقال بين المقطع $index و ${index + 1}", fontSize = 12.sp, color = Color.Gray)
+                            Transition.entries.chunked(4).forEach { row ->
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    row.forEach { t ->
+                                        Column(
+                                            Modifier.weight(1f).padding(vertical = 3.dp).clip(RoundedCornerShape(10.dp))
+                                                .background(if (c.transition == t) Accent else Color(0xFF2A2A33))
+                                                .clickable {
+                                                    update(c.copy(transition = t))
+                                                    previewCut(index, c.transitionMs)
+                                                }
+                                                .padding(vertical = 8.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally
+                                        ) {
+                                            Text(if (t == Transition.NONE) "✕" else t.icon, fontSize = 20.sp)
+                                            Text(t.label, fontSize = 10.sp, maxLines = 1)
+                                        }
+                                    }
+                                }
+                            }
+                            Knob("المدة (ث)", c.transitionMs / 1000f, 0.2f..1.5f, {
+                                draftClip = c.copy(transitionMs = (it * 1000).toLong())
+                            }) {
+                                commitClip()
+                                previewCut(index, c.transitionMs)
+                            }
+                            TextButton({
+                                change(project.copy(clips = project.clips.mapIndexed { i, other ->
+                                    if (i == 0) other else other.copy(transition = c.transition, transitionMs = c.transitionMs)
+                                }))
+                            }) { Text("تطبيق على كل الفواصل") }
                         }
-                        TextButton({
-                            change(project.copy(clips = project.clips.mapIndexed { i, other ->
-                                if (i == 0) other else other.copy(transition = c.transition)
-                            }))
-                        }) { Text("تطبيق على كل المقاطع") }
                     }
 
                     Panel.COLOR -> clip?.let { c ->
@@ -1046,7 +1105,10 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
             Tool(Icons.Filled.Edit, "تعديل", has, panel == Panel.EDIT) { open(Panel.EDIT) }
             Tool(Icons.Filled.Speed, "السرعة", has, panel == Panel.SPEED) { open(Panel.SPEED) }
             Tool(Icons.Filled.Animation, "الحركة", has, panel == Panel.MOTION) { open(Panel.MOTION) }
-            Tool(Icons.Filled.SwapHoriz, "انتقالات", has, panel == Panel.TRANSITION) { open(Panel.TRANSITION) }
+            Tool(Icons.Filled.SwapHoriz, "انتقالات", has, panel == Panel.TRANSITION) {
+                transitionId = project.clips.getOrNull(selected.coerceAtLeast(1))?.id
+                open(Panel.TRANSITION)
+            }
             Tool(Icons.Filled.Palette, "الألوان", has, panel == Panel.COLOR) { open(Panel.COLOR) }
             Tool(Icons.Filled.AutoFixHigh, "مؤثرات", has, panel == Panel.LOOK) { open(Panel.LOOK) }
             Tool(Icons.Filled.MusicNote, "الصوت", has, panel == Panel.AUDIO) { open(Panel.AUDIO) }
