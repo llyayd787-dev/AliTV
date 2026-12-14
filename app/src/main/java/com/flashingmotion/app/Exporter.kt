@@ -8,23 +8,21 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
-import android.graphics.Paint
-import android.graphics.Typeface
 import android.net.Uri
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
-import android.text.Layout
-import android.text.StaticLayout
-import android.text.TextPaint
+import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.audio.ChannelMixingAudioProcessor
 import androidx.media3.common.audio.ChannelMixingMatrix
 import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.effect.BitmapOverlay
+import androidx.media3.effect.FrameDropEffect
 import androidx.media3.effect.MatrixTransformation
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.OverlaySettings
@@ -33,6 +31,7 @@ import androidx.media3.effect.RgbMatrix
 import androidx.media3.effect.SpeedChangeEffect
 import androidx.media3.effect.TextureOverlay
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
@@ -40,13 +39,25 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import androidx.media3.transformer.VideoEncoderSettings
 import com.google.common.collect.ImmutableList
 import java.io.File
+import java.nio.ByteBuffer
 import kotlin.concurrent.thread
 
-const val FLASH_MS = 220L
-const val PUNCH_MS = 320L
-const val SIGNATURE = "✦ Flashing Motion"
+data class ExportOptions(val shortSide: Int = 1080, val fps: Int = 30, val quality: Int = 1) {
+    fun size(ratio: Ratio): Pair<Int, Int> {
+        val k = shortSide.toFloat() / minOf(ratio.width, ratio.height)
+        fun even(v: Float) = (v / 2).toInt() * 2
+        return even(ratio.width * k) to even(ratio.height * k)
+    }
+
+    fun bitrate(ratio: Ratio): Int {
+        val (w, h) = size(ratio)
+        val bitsPerPixel = floatArrayOf(0.08f, 0.14f, 0.24f)[quality]
+        return (w.toLong() * h * fps * bitsPerPixel).toLong().coerceAtMost(80_000_000L).toInt()
+    }
+}
 
 private fun volumeProcessor(volume: Float): AudioProcessor = ChannelMixingAudioProcessor().apply {
     // Always output stereo so clips with different channel counts can be joined.
@@ -54,9 +65,41 @@ private fun volumeProcessor(volume: Float): AudioProcessor = ChannelMixingAudioP
     putChannelMixingMatrix(ChannelMixingMatrix(2, 2, floatArrayOf(volume, 0f, 0f, volume)))
 }
 
-/** Converts the shared 4x5 matrix into the column-major 4x4 that Media3 expects. */
-private fun rgbEffect(filter: Filter): RgbMatrix {
-    val m = filter.matrix()
+/** Applies fade in / out; [offsetMs] is where this item starts inside the faded span. */
+private class FadeProcessor(
+    private val offsetMs: Long,
+    private val totalMs: Long,
+    private val fadeInMs: Long,
+    private val fadeOutMs: Long
+) : BaseAudioProcessor() {
+    private var frames = 0L
+
+    override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) {
+            throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
+        }
+        return inputAudioFormat
+    }
+
+    override fun queueInput(inputBuffer: ByteBuffer) {
+        val output = replaceOutputBuffer(inputBuffer.remaining())
+        val channels = inputAudioFormat.channelCount
+        while (inputBuffer.remaining() >= 2 * channels) {
+            val ms = offsetMs + frames * 1000 / inputAudioFormat.sampleRate
+            val gain = fadeGain(ms, totalMs, fadeInMs, fadeOutMs)
+            repeat(channels) { output.putShort((inputBuffer.short * gain).toInt().toShort()) }
+            frames++
+        }
+        output.flip()
+    }
+
+    override fun onFlush() {
+        frames = 0
+    }
+}
+
+/** Converts a 4x5 matrix into the column-major 4x4 that Media3 expects. */
+private fun rgbEffect(m: FloatArray): RgbMatrix {
     val gl = FloatArray(16)
     for (row in 0..2) {
         for (col in 0..2) gl[col * 4 + row] = m[row * 5 + col]
@@ -66,74 +109,48 @@ private fun rgbEffect(filter: Filter): RgbMatrix {
     return RgbMatrix { _, _ -> gl }
 }
 
-fun textPaint(color: Int, sizePx: Float) = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-    this.color = color
-    textSize = sizePx
-    typeface = Typeface.DEFAULT_BOLD
-    setShadowLayer(sizePx * 0.12f, 0f, sizePx * 0.04f, Color.argb(190, 0, 0, 0))
-}
-
-private class TextsOverlay(private val project: Project, private val signature: Boolean) : BitmapOverlay() {
+private class TextsOverlay(
+    private val project: Project,
+    private val signature: Boolean,
+    private val width: Int,
+    private val height: Int
+) : BitmapOverlay() {
     private var key: String? = null
-    private lateinit var bitmap: Bitmap
+    private val bitmap: Bitmap by lazy { Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888) }
 
     override fun getBitmap(presentationTimeUs: Long): Bitmap {
         val ms = presentationTimeUs / 1000
-        val active = project.texts.filter { ms >= it.startMs && ms < it.endMs }
-        val newKey = active.joinToString { it.id }
+        // Redraw only when the visible texts change or one of them is animating.
+        val newKey = project.texts.filter { ms >= it.startMs && ms < it.endMs }.joinToString {
+            val moving = it.anim != TextAnim.NONE && ms - it.startMs < TEXT_ANIM_MS + 50
+            if (moving) "${it.id}@$ms" else it.id
+        }
         if (newKey != key) {
             key = newKey
-            val w = project.ratio.width
-            val h = project.ratio.height
-            bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bitmap)
-            for (t in active) {
-                val paint = textPaint(t.color, w * t.size)
-                val layout = StaticLayout.Builder.obtain(t.text, 0, t.text.length, paint, (w * 0.9f).toInt())
-                    .setAlignment(Layout.Alignment.ALIGN_CENTER)
-                    .build()
-                canvas.save()
-                canvas.translate(w * 0.05f, h * t.y - layout.height / 2f)
-                layout.draw(canvas)
-                canvas.restore()
-            }
-            if (signature) {
-                val paint = textPaint(Color.argb(180, 255, 255, 255), w * 0.032f)
-                canvas.drawText(SIGNATURE, w - paint.measureText(SIGNATURE) - w * 0.035f, h - w * 0.04f, paint)
-            }
+            bitmap.eraseColor(Color.TRANSPARENT)
+            drawTexts(Canvas(bitmap), width.toFloat(), height.toFloat(), project, ms, signature)
         }
         return bitmap
     }
 }
 
-private class FlashOverlay(ratio: Ratio, private val startsMs: List<Long>) : BitmapOverlay() {
-    private val white = Bitmap.createBitmap(ratio.width, ratio.height, Bitmap.Config.ARGB_8888)
-        .apply { eraseColor(Color.WHITE) }
+private class SolidOverlay(
+    color: Int,
+    width: Int,
+    height: Int,
+    private val alphaAt: (Long) -> Float
+) : BitmapOverlay() {
+    private val solid = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply { eraseColor(color) }
 
-    override fun getBitmap(presentationTimeUs: Long): Bitmap = white
+    override fun getBitmap(presentationTimeUs: Long): Bitmap = solid
 
     override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings =
-        OverlaySettings.Builder().setAlphaScale(flashAlpha(startsMs, presentationTimeUs / 1000)).build()
+        OverlaySettings.Builder().setAlphaScale(alphaAt(presentationTimeUs / 1000)).build()
 }
 
-fun flashAlpha(startsMs: List<Long>, ms: Long): Float {
-    val since = startsMs.map { ms - it }.firstOrNull { it in 0 until FLASH_MS } ?: return 0f
-    return 1f - since.toFloat() / FLASH_MS
-}
-
-fun punchScale(startsMs: List<Long>, ms: Long): Float {
-    val since = startsMs.map { ms - it }.firstOrNull { it in 0 until PUNCH_MS } ?: return 1f
-    val left = 1f - since.toFloat() / PUNCH_MS
-    return 1f + 0.22f * left * left
-}
-
-fun Project.flashStarts(): List<Long> = clips.indices.filter { clips[it].flash }.map { startOf(it) }
-fun Project.punchStarts(): List<Long> = clips.indices.filter { clips[it].punch }.map { startOf(it) }
-
-fun buildComposition(project: Project, signature: Boolean): Composition {
-    val presentation = Presentation.createForWidthAndHeight(
-        project.ratio.width, project.ratio.height, Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
-    )
+fun buildComposition(context: Context, project: Project, signature: Boolean, options: ExportOptions): Composition {
+    val (width, height) = options.size(project.ratio)
+    val presentation = Presentation.createForWidthAndHeight(width, height, Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP)
     val items = project.clips.map { clip ->
         val media = MediaItem.Builder()
             .setUri(Uri.parse(clip.uri))
@@ -151,33 +168,62 @@ fun buildComposition(project: Project, signature: Boolean): Composition {
             audio += SonicAudioProcessor().apply { setSpeed(clip.speed) }
         }
         audio += volumeProcessor(clip.volume)
+        if (clip.fadeInMs > 0 || clip.fadeOutMs > 0) {
+            audio += FadeProcessor(0, clip.durationMs, clip.fadeInMs, clip.fadeOutMs)
+        }
+        video += FrameDropEffect.createDefaultFrameDropEffect(options.fps.toFloat())
         video += presentation
-        if (clip.filter != Filter.NONE) video += rgbEffect(clip.filter)
+        if (clip.filter != Filter.NONE || clip.adjust != Adjust()) video += rgbEffect(colorMatrix(clip))
         EditedMediaItem.Builder(media).setEffects(Effects(audio, video)).build()
     }
 
     val sequences = mutableListOf(EditedMediaItemSequence(items))
     project.music?.let { uri ->
-        val music = EditedMediaItem.Builder(MediaItem.fromUri(Uri.parse(uri)))
-            .setRemoveVideo(true)
-            .setEffects(Effects(listOf(volumeProcessor(project.musicVolume)), emptyList()))
-            .build()
-        sequences += EditedMediaItemSequence(listOf(music), /* isLooping= */ true)
+        // Repeat the track until the video ends, trimming the last copy.
+        val total = project.durationMs
+        val length = videoDuration(context, Uri.parse(uri))
+        if (length > 200) {
+            val copies = mutableListOf<EditedMediaItem>()
+            var at = 0L
+            while (at < total && copies.size < 200) {
+                val part = minOf(length, total - at)
+                val media = MediaItem.Builder()
+                    .setUri(Uri.parse(uri))
+                    .setClippingConfiguration(MediaItem.ClippingConfiguration.Builder().setEndPositionMs(part).build())
+                    .build()
+                val audio = mutableListOf(volumeProcessor(project.musicVolume))
+                if (project.musicFade) audio += FadeProcessor(at, total, 800, 1500)
+                copies += EditedMediaItem.Builder(media).setRemoveVideo(true)
+                    .setEffects(Effects(audio, emptyList()))
+                    .build()
+                at += part
+            }
+            sequences += EditedMediaItemSequence(copies)
+        }
     }
 
     // Time-based effects run on the joined timeline.
+    val aspect = width.toFloat() / height
     val timeline = mutableListOf<Effect>()
-    val punches = project.punchStarts()
-    if (punches.isNotEmpty()) {
+    if (project.clips.any { it.keyframes.isNotEmpty() || it.fx != Fx.NONE || it.transition != Transition.NONE }) {
         timeline += MatrixTransformation { timeUs ->
-            val s = punchScale(punches, timeUs / 1000)
-            Matrix().apply { postScale(s, s) }
+            val f = frameAt(project, timeUs / 1000)
+            Matrix().apply {
+                postScale(f.scale * aspect, f.scale)
+                postRotate(-f.rotation)
+                postScale(1f / aspect, 1f)
+                postTranslate(f.x * 2f, -f.y * 2f)
+            }
         }
     }
     val overlays = mutableListOf<TextureOverlay>()
-    val flashes = project.flashStarts()
-    if (flashes.isNotEmpty()) overlays += FlashOverlay(project.ratio, flashes)
-    if (project.texts.isNotEmpty() || signature) overlays += TextsOverlay(project, signature)
+    if (project.clips.any { it.transition == Transition.FADE }) {
+        overlays += SolidOverlay(Color.BLACK, width, height) { frameAt(project, it).black }
+    }
+    if (project.clips.any { it.transition == Transition.FLASH || it.fx == Fx.GLITCH }) {
+        overlays += SolidOverlay(Color.WHITE, width, height) { frameAt(project, it).white }
+    }
+    if (project.texts.isNotEmpty() || signature) overlays += TextsOverlay(project, signature, width, height)
     if (overlays.isNotEmpty()) timeline += OverlayEffect(ImmutableList.copyOf(overlays))
 
     return Composition.Builder(sequences)
@@ -196,13 +242,19 @@ class Exporter(private val context: Context) {
     fun start(
         project: Project,
         signature: Boolean,
+        options: ExportOptions,
         onProgress: (Int) -> Unit,
         onDone: (Uri) -> Unit,
         onFail: (String) -> Unit
     ) {
         val file = File(context.cacheDir, "export-${System.currentTimeMillis()}.mp4")
         output = file
+        val encoder = DefaultEncoderFactory.Builder(context)
+            .setRequestedVideoEncoderSettings(VideoEncoderSettings.Builder().setBitrate(options.bitrate(project.ratio)).build())
+            .setEnableFallback(true)
+            .build()
         val t = Transformer.Builder(context)
+            .setEncoderFactory(encoder)
             .addListener(object : Transformer.Listener {
                 override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                     transformer = null
@@ -223,7 +275,7 @@ class Exporter(private val context: Context) {
             .build()
         transformer = t
         try {
-            t.start(buildComposition(project, signature), file.absolutePath)
+            t.start(buildComposition(context, project, signature, options), file.absolutePath)
         } catch (e: Exception) {
             transformer = null
             onFail(e.message ?: "تعذر بدء التصدير")

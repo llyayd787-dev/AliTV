@@ -12,11 +12,13 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -102,20 +104,26 @@ private fun Home(store: Store, settings: AppSettings, onOpen: (String) -> Unit) 
                     Text("لا توجد مشاريع بعد\nاضغط + لتبدأ أول فيديو", color = Color.Gray, lineHeight = 26.sp)
                 }
             } else {
-                LazyColumn(contentPadding = PaddingValues(16.dp, 0.dp, 16.dp, 96.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("مسوداتك", Modifier.padding(horizontal = 18.dp, vertical = 4.dp), color = Color.Gray)
+                LazyVerticalGrid(
+                    GridCells.Fixed(2),
+                    contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 96.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                     items(projects, key = { it.id }) { p ->
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
+                        Column(
+                            Modifier.clip(RoundedCornerShape(18.dp))
                                 .background(MaterialTheme.colorScheme.surface)
                                 .combinedClickable(onClick = { onOpen(p.id) }, onLongClick = { selected = p })
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Thumbnail(p.clips.firstOrNull()?.uri, p.clips.firstOrNull()?.startMs ?: 0L, Modifier.size(64.dp).clip(RoundedCornerShape(10.dp)))
-                            Column(Modifier.padding(horizontal = 12.dp)) {
-                                Text(p.name, fontWeight = FontWeight.Bold)
-                                Text("${formatTime(p.durationMs)} • ${p.ratio.label}", color = Color.Gray, fontSize = 13.sp)
+                            Thumbnail(p.clips.firstOrNull()?.uri, p.clips.firstOrNull()?.startMs ?: 0L, Modifier.fillMaxWidth().aspectRatio(1f))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f).padding(10.dp)) {
+                                    Text(p.name, fontWeight = FontWeight.Bold, maxLines = 1)
+                                    Text("${formatTime(p.durationMs)} • ${p.ratio.label}", color = Color.Gray, fontSize = 12.sp)
+                                }
+                                IconButton({ selected = p }) { Icon(Icons.Filled.MoreVert, "خيارات") }
                             }
                         }
                     }
@@ -154,11 +162,18 @@ private fun Home(store: Store, settings: AppSettings, onOpen: (String) -> Unit) 
                 }) { Text("حفظ") }
             },
             dismissButton = {
-                TextButton({
-                    store.delete(p)
-                    projects = store.list()
-                    selected = null
-                }) { Text("حذف المشروع", color = Color(0xFFFF6B6B)) }
+                Row {
+                    TextButton({
+                        store.duplicate(p)
+                        projects = store.list()
+                        selected = null
+                    }) { Text("نسخ") }
+                    TextButton({
+                        store.delete(p)
+                        projects = store.list()
+                        selected = null
+                    }) { Text("حذف", color = Color(0xFFFF6B6B)) }
+                }
             }
         )
     }

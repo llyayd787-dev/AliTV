@@ -44,6 +44,27 @@ enum class Ratio(val label: String, val width: Int, val height: Int) {
     PORTRAIT("4:5", 1080, 1350)
 }
 
+enum class Transition(val label: String) {
+    NONE("بدون"), FADE("تلاشي"), FLASH("فلاش"), ZOOM("زوم"), SLIDE("انزلاق"), SPIN("دوران")
+}
+
+enum class Fx(val label: String) {
+    NONE("بدون"), SHAKE("اهتزاز"), PULSE("نبض"), GLITCH("Glitch"), KENBURNS("زوم بطيء")
+}
+
+enum class TextAnim(val label: String) { NONE("ثابت"), FADE("تلاشي"), POP("قفزة"), SLIDE("صعود") }
+
+/** Manual colour grading on top of the filter; every value is -1..1 and 0 means unchanged. */
+data class Adjust(
+    val brightness: Float = 0f,
+    val contrast: Float = 0f,
+    val saturation: Float = 0f,
+    val temperature: Float = 0f
+)
+
+/** A point of the animation curve. [at] is measured in source time so trimming and splitting keep it in place. */
+data class Keyframe(val at: Long, val scale: Float = 1f, val x: Float = 0f, val y: Float = 0f, val rotation: Float = 0f)
+
 data class Clip(
     val id: String = newId(),
     val uri: String,
@@ -53,10 +74,13 @@ data class Clip(
     val speed: Float = 1f,
     val volume: Float = 1f,
     val filter: Filter = Filter.NONE,
-    /** White flash at the start of the clip. */
-    val flash: Boolean = false,
-    /** Quick zoom "punch" at the start of the clip. */
-    val punch: Boolean = false
+    val adjust: Adjust = Adjust(),
+    /** Transition into this clip. */
+    val transition: Transition = Transition.NONE,
+    val fx: Fx = Fx.NONE,
+    val keyframes: List<Keyframe> = emptyList(),
+    val fadeInMs: Long = 0,
+    val fadeOutMs: Long = 0
 ) {
     /** Duration on the timeline, after speed. */
     val durationMs: Long get() = ((endMs - startMs) / speed).toLong().coerceAtLeast(1L)
@@ -71,7 +95,11 @@ data class TextItem(
     val y: Float = 0.75f,
     /** Text size as a fraction of the frame width. */
     val size: Float = 0.08f,
-    val color: Int = -1
+    val color: Int = -1,
+    val x: Float = 0.5f,
+    val font: Int = 0,
+    val boxed: Boolean = false,
+    val anim: TextAnim = TextAnim.NONE
 )
 
 data class Project(
@@ -82,7 +110,8 @@ data class Project(
     val clips: List<Clip> = emptyList(),
     val texts: List<TextItem> = emptyList(),
     val music: String? = null,
-    val musicVolume: Float = 0.8f
+    val musicVolume: Float = 0.8f,
+    val musicFade: Boolean = true
 ) {
     val durationMs: Long get() = clips.sumOf { it.durationMs }
 
@@ -101,21 +130,44 @@ data class Project(
 private fun Clip.toJson() = JSONObject()
     .put("id", id).put("uri", uri).put("source", sourceMs).put("start", startMs).put("end", endMs)
     .put("speed", speed.toDouble()).put("volume", volume.toDouble()).put("filter", filter.name)
-    .put("flash", flash).put("punch", punch)
+    .put("brightness", adjust.brightness.toDouble()).put("contrast", adjust.contrast.toDouble())
+    .put("saturation", adjust.saturation.toDouble()).put("temperature", adjust.temperature.toDouble())
+    .put("transition", transition.name).put("fx", fx.name).put("fadeIn", fadeInMs).put("fadeOut", fadeOutMs)
+    .put("keyframes", JSONArray(keyframes.map {
+        JSONObject().put("at", it.at).put("scale", it.scale.toDouble()).put("x", it.x.toDouble())
+            .put("y", it.y.toDouble()).put("rotation", it.rotation.toDouble())
+    }))
+
+private fun JSONObject.float(name: String, default: Float = 0f) = optDouble(name, default.toDouble()).toFloat()
 
 private fun clipFrom(o: JSONObject) = Clip(
-    o.getString("id"), o.getString("uri"), o.getLong("source"), o.getLong("start"), o.getLong("end"),
-    o.getDouble("speed").toFloat(), o.getDouble("volume").toFloat(), Filter.valueOf(o.getString("filter")),
-    o.optBoolean("flash"), o.optBoolean("punch")
+    id = o.getString("id"), uri = o.getString("uri"), sourceMs = o.getLong("source"),
+    startMs = o.getLong("start"), endMs = o.getLong("end"),
+    speed = o.float("speed", 1f), volume = o.float("volume", 1f), filter = Filter.valueOf(o.getString("filter")),
+    adjust = Adjust(o.float("brightness"), o.float("contrast"), o.float("saturation"), o.float("temperature")),
+    // Projects from the first version stored "flash" and "punch" switches.
+    transition = when {
+        o.has("transition") -> Transition.valueOf(o.getString("transition"))
+        o.optBoolean("flash") -> Transition.FLASH
+        o.optBoolean("punch") -> Transition.ZOOM
+        else -> Transition.NONE
+    },
+    fx = Fx.valueOf(o.optString("fx", "NONE")),
+    keyframes = (o.optJSONArray("keyframes") ?: JSONArray()).mapObjects {
+        Keyframe(it.getLong("at"), it.float("scale", 1f), it.float("x"), it.float("y"), it.float("rotation"))
+    },
+    fadeInMs = o.optLong("fadeIn"), fadeOutMs = o.optLong("fadeOut")
 )
 
 private fun TextItem.toJson() = JSONObject()
     .put("id", id).put("text", text).put("start", startMs).put("end", endMs)
     .put("y", y.toDouble()).put("size", size.toDouble()).put("color", color)
+    .put("x", x.toDouble()).put("font", font).put("boxed", boxed).put("anim", anim.name)
 
 private fun textFrom(o: JSONObject) = TextItem(
     o.getString("id"), o.getString("text"), o.getLong("start"), o.getLong("end"),
-    o.getDouble("y").toFloat(), o.getDouble("size").toFloat(), o.getInt("color")
+    o.float("y", 0.75f), o.float("size", 0.08f), o.getInt("color"),
+    o.float("x", 0.5f), o.optInt("font"), o.optBoolean("boxed"), TextAnim.valueOf(o.optString("anim", "NONE"))
 )
 
 private fun <T> JSONArray.mapObjects(f: (JSONObject) -> T): List<T> = (0 until length()).map { f(getJSONObject(it)) }
@@ -132,7 +184,7 @@ class Store(private val context: Context) {
         return Project(
             o.getString("id"), o.getString("name"), o.getLong("updated"), Ratio.valueOf(o.getString("ratio")),
             o.getJSONArray("clips").mapObjects(::clipFrom), o.getJSONArray("texts").mapObjects(::textFrom),
-            o.optString("music").ifEmpty { null }, o.optDouble("musicVolume", 0.8).toFloat()
+            o.optString("music").ifEmpty { null }, o.optDouble("musicVolume", 0.8).toFloat(), o.optBoolean("musicFade", true)
         )
     }
 
@@ -140,11 +192,13 @@ class Store(private val context: Context) {
         val o = JSONObject()
             .put("id", p.id).put("name", p.name).put("updated", System.currentTimeMillis()).put("ratio", p.ratio.name)
             .put("clips", JSONArray(p.clips.map { it.toJson() })).put("texts", JSONArray(p.texts.map { it.toJson() }))
-            .put("music", p.music ?: "").put("musicVolume", p.musicVolume.toDouble())
+            .put("music", p.music ?: "").put("musicVolume", p.musicVolume.toDouble()).put("musicFade", p.musicFade)
         val tmp = File(dir, "${p.id}.tmp")
         tmp.writeText(o.toString())
         tmp.renameTo(File(dir, "${p.id}.json"))
     }
+
+    fun duplicate(p: Project) = save(p.copy(id = newId(), name = "${p.name} (نسخة)"))
 
     fun delete(p: Project) {
         File(dir, "${p.id}.json").delete()
