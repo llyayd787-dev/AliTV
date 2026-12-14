@@ -4,11 +4,7 @@ package com.flashingmotion.app
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.media.MediaCodec
-import android.media.MediaCodecInfo
-import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
-import android.media.MediaMuxer
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
@@ -26,11 +22,6 @@ import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
 import kotlin.random.Random
-
-private fun mediaFile(context: Context, extension: String): File {
-    val dir = File(context.filesDir, "media").apply { mkdirs() }
-    return File(dir, "${newId()}.$extension")
-}
 
 const val FREEZE_MAX_MS = 6000L
 
@@ -78,111 +69,13 @@ fun makeFreeze(context: Context, uri: String, atMs: Long, onResult: (Uri?) -> Un
 }
 
 const val REVERSE_MAX_MS = 10_000L
-private const val REVERSE_FPS = 24
 
 /** Re-encodes [fromMs]..[toMs] backwards, without sound. Slow: run it off the main thread. */
-fun makeReverse(context: Context, uri: String, fromMs: Long, toMs: Long, onProgress: (Int) -> Unit): Uri {
-    val output = mediaFile(context, "mp4")
-    val retriever = MediaMetadataRetriever()
-    var codec: MediaCodec? = null
-    var muxer: MediaMuxer? = null
-    var finished = false
-    try {
-        retriever.setDataSource(context, Uri.parse(uri))
-        fun frame(ms: Long) = retriever.getFrameAtTime(ms * 1000, MediaMetadataRetriever.OPTION_CLOSEST)
-        val first = frame(toMs - 1) ?: error("تعذر قراءة الفيديو")
-        val k = minOf(1f, 1280f / maxOf(first.width, first.height))
-        val width = (first.width * k).toInt() / 16 * 16
-        val height = (first.height * k).toInt() / 16 * 16
-
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-            setInteger(MediaFormat.KEY_BIT_RATE, width * height * 6)
-            setInteger(MediaFormat.KEY_FRAME_RATE, REVERSE_FPS)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-        }
-        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        codec = encoder
-        encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        encoder.start()
-        val writer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        muxer = writer
-
-        val info = MediaCodec.BufferInfo()
-        var track = -1
-        fun drain(untilEnd: Boolean) {
-            var idle = 0
-            while (true) {
-                val index = encoder.dequeueOutputBuffer(info, 10_000)
-                if (index == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    if (!untilEnd) return
-                    if (++idle > 500) error("توقف المرمّز")
-                } else if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    track = writer.addTrack(encoder.outputFormat)
-                    writer.start()
-                } else if (index >= 0) {
-                    val data = encoder.getOutputBuffer(index)!!
-                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0) {
-                        writer.writeSampleData(track, data, info)
-                    }
-                    encoder.releaseOutputBuffer(index, false)
-                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
-                }
-            }
-        }
-
-        fun inputBuffer(): Int {
-            repeat(500) {
-                val index = encoder.dequeueInputBuffer(10_000)
-                if (index >= 0) return index
-                drain(false)
-            }
-            error("توقف المرمّز")
-        }
-
-        val frames = ((toMs - fromMs) * REVERSE_FPS / 1000).toInt().coerceAtLeast(2)
-        val pixels = IntArray(width * height)
-        for (i in 0 until frames) {
-            val at = toMs - 1 - (toMs - fromMs - 1) * i / (frames - 1)
-            val bitmap = frame(at) ?: continue
-            val scaled = Bitmap.createScaledBitmap(bitmap, width, height, true)
-            scaled.getPixels(pixels, 0, width, 0, 0, width, height)
-            val index = inputBuffer()
-            val image = encoder.getInputImage(index)!!
-            val (yPlane, uPlane, vPlane) = image.planes
-            for (row in 0 until height) {
-                for (col in 0 until width) {
-                    val c = pixels[row * width + col]
-                    val r = c shr 16 and 255
-                    val g = c shr 8 and 255
-                    val b = c and 255
-                    val y = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
-                    yPlane.buffer.put(row * yPlane.rowStride + col * yPlane.pixelStride, y.toByte())
-                    if (row % 2 == 0 && col % 2 == 0) {
-                        val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
-                        val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
-                        uPlane.buffer.put(row / 2 * uPlane.rowStride + col / 2 * uPlane.pixelStride, u.toByte())
-                        vPlane.buffer.put(row / 2 * vPlane.rowStride + col / 2 * vPlane.pixelStride, v.toByte())
-                    }
-                }
-            }
-            encoder.queueInputBuffer(index, 0, width * height * 3 / 2, i * 1_000_000L / REVERSE_FPS, 0)
-            drain(false)
-            onProgress((i + 1) * 100 / frames)
-        }
-        encoder.queueInputBuffer(inputBuffer(), 0, 0, frames * 1_000_000L / REVERSE_FPS, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-        drain(true)
-        writer.stop()
-        finished = true
-        return Uri.fromFile(output)
-    } finally {
-        retriever.release()
-        runCatching { codec?.stop() }
-        codec?.release()
-        runCatching { muxer?.release() }
-        if (!finished) output.delete()
-    }
-}
+fun makeReverse(context: Context, uri: String, fromMs: Long, toMs: Long, onProgress: (Int) -> Unit): Uri =
+    renderVideo(
+        context, uri, fromMs, toMs, 24, false,
+        { i, count -> toMs - 1 - (toMs - fromMs - 1) * i / (count - 1) }, onProgress
+    ) { frame, _ -> frame }
 
 /** Records the microphone into an AAC file. */
 class VoiceRecorder(private val context: Context) {

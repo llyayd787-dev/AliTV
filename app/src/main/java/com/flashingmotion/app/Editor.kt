@@ -11,6 +11,7 @@ import android.graphics.Paint
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.speech.SpeechRecognizer
 import android.view.LayoutInflater
 import android.view.View
 import androidx.activity.compose.BackHandler
@@ -58,7 +59,7 @@ private fun mediaItem(clip: Clip) = MediaItem.Builder()
     )
     .build()
 
-private enum class Panel { NONE, EDIT, SPEED, MOTION, TRANSITION, COLOR, AUDIO, TEXT, LAYERS, LOOK, RATIO }
+private enum class Panel { NONE, EDIT, SPEED, MOTION, TRANSITION, COLOR, AUDIO, TEXT, LAYERS, LOOK, SMART, RATIO }
 
 private val SPEED_CURVES = listOf(
     "بطل" to listOf(2f, 1.25f, 0.5f, 0.5f, 1.25f, 2f),
@@ -93,6 +94,10 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
     var recordingFrom by remember { mutableStateOf<Long?>(null) }
     var colorTab by remember { mutableIntStateOf(0) }
     var beatStep by remember { mutableIntStateOf(2) }
+    var removeColor by remember { mutableIntStateOf(0xFF000000.toInt()) }
+    var removeImage by remember { mutableStateOf<String?>(null) }
+    var language by remember { mutableStateOf("ar-IQ") }
+    var script by remember { mutableStateOf<String?>(null) }
     var showExport by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf<Int?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -399,6 +404,155 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
             }
             if (color != null) setLook { it.copy(keyColor = color, chroma = true) }
         }
+    }
+
+    val pickRemoveImage = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            take(uri)
+            removeImage = uri.toString()
+        }
+    }
+
+    /** Runs a slow job with a progress dialog; [done] is called on the main thread when it succeeds. */
+    fun <T> slow(label: String, work: ((Int) -> Unit) -> T, done: (T) -> Unit) {
+        player.pause()
+        busy = "$label…"
+        view.keepScreenOn = true
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching { work { busy = "$label… $it%" } } }
+            busy = null
+            view.keepScreenOn = false
+            result.onSuccess(done).onFailure { message = "تعذر إتمام العملية: ${it.message}" }
+        }
+    }
+
+    /** Replaces the clip under the playhead with a processed copy of it. */
+    fun processClip(label: String, work: (Clip, (Int) -> Unit) -> Uri) {
+        val c = project.clips.getOrNull(project.indexAt(position)) ?: return
+        if (c.endMs - c.startMs > SMART_MAX_MS) {
+            message = "هذه الأداة تدعم مقاطع حتى 15 ثانية. قسّم المقطع أولاً"
+            return
+        }
+        slow(label, { progress ->
+            val uri = work(c, progress)
+            uri to videoDuration(context, uri)
+        }) { (uri, length) ->
+            val processed = c.copy(
+                id = newId(), uri = uri.toString(), sourceMs = length, startMs = 0, endMs = length,
+                keyframes = c.keyframes.map { it.copy(at = it.at - c.startMs) }
+            )
+            change(project.copy(clips = project.clips.map { if (it.id == c.id) processed else it }))
+        }
+    }
+
+    fun cleanAudio() {
+        val i = project.indexAt(position)
+        val c = project.clips.getOrNull(i) ?: return
+        if (c.speed != 1f) {
+            message = "أعد سرعة المقطع إلى 1x قبل تنظيف صوته"
+            return
+        }
+        val at = project.startOf(i)
+        slow("جارٍ إزالة الضوضاء", {
+            val (samples, rate) = decodeMono(context, c.uri, c.startMs, c.endMs)
+            writeWav(context, denoise(samples), rate)
+        }) { uri ->
+            val length = videoDuration(context, uri)
+            val cleaned = SoundItem(uri = uri.toString(), name = "✨ صوت نظيف", startMs = at, sourceMs = length, volume = c.volume)
+            change(
+                project.copy(
+                    clips = project.clips.map { if (it.id == c.id) it.copy(volume = 0f) else it },
+                    sounds = project.sounds + cleaned
+                )
+            )
+        }
+    }
+
+    /**
+     * Finds the speech in the selected sound, or else in the clip under the playhead. Gives [use] the
+     * samples, their rate, the speech stretches and a way to turn a sample time into a timeline time.
+     */
+    fun withSpeech(use: (FloatArray, Int, List<LongRange>, (Long) -> Long) -> Unit) {
+        val voice = project.sounds.firstOrNull { it.id == soundId }
+        val i = project.indexAt(position)
+        val c = project.clips.getOrNull(i) ?: return
+        val uri = voice?.uri ?: c.uri
+        val from = voice?.trimStartMs ?: c.startMs
+        val to = voice?.trimEndMs ?: c.endMs
+        val offset = voice?.startMs ?: project.startOf(i)
+        val speed = if (voice != null) 1f else c.speed
+        if (to - from > 180_000) {
+            message = "الحد 3 دقائق للمرة الواحدة"
+            return
+        }
+        slow("جارٍ تحليل الكلام", {
+            val (samples, rate) = decodeMono(context, uri, from, to)
+            Triple(samples, rate, speechSegments(samples, rate))
+        }) { (samples, rate, segments) ->
+            if (segments.isEmpty()) message = "لم أعثر على كلام واضح"
+            else use(samples, rate, segments) { offset + (it / speed).toLong() }
+        }
+    }
+
+    fun caption(text: String, from: Long, to: Long) = TextItem(
+        text = text, startMs = from, endMs = to.coerceAtLeast(from + 500), y = 0.82f, size = 0.055f, boxed = true
+    )
+
+    fun autoCaptions() {
+        if (Build.VERSION.SDK_INT < 33 || !SpeechRecognizer.isRecognitionAvailable(context)) {
+            message = "الترجمة التلقائية تحتاج أندرويد 13 وخدمة التعرف على الكلام. استخدم (توزيع نص)"
+            return
+        }
+        withSpeech { samples, rate, segments, time ->
+            scope.launch {
+                val audio = resample(samples, rate, 16000)
+                val captions = ArrayList<TextItem>()
+                segments.forEachIndexed { n, part ->
+                    busy = "جارٍ التعرف على الكلام ${n + 1}/${segments.size}"
+                    val a = (part.first * 16).toInt().coerceIn(0, audio.size)
+                    val b = (part.last * 16).toInt().coerceIn(a, audio.size)
+                    val text = recognize(context, audio.copyOfRange(a, b), language)
+                    if (!text.isNullOrBlank()) captions.add(caption(text, time(part.first), time(part.last)))
+                }
+                busy = null
+                if (captions.isEmpty()) message = "لم يتعرف الهاتف على الكلام. جرّب (توزيع نص)"
+                else change(project.copy(texts = project.texts + captions))
+            }
+        }
+    }
+
+    /** Spreads typed lines over the speech, giving longer lines more time. */
+    fun spreadScript(lines: List<String>) = withSpeech { _, _, segments, time ->
+        val spoken = segments.sumOf { it.last - it.first }
+        val letters = lines.sumOf { it.length }.coerceAtLeast(1)
+        fun moment(at: Long): Long {
+            var left = at
+            for (part in segments) {
+                if (left <= part.last - part.first) return part.first + left
+                left -= part.last - part.first
+            }
+            return segments.last().last
+        }
+        var used = 0
+        val captions = lines.map { line ->
+            val from = spoken * used / letters
+            used += line.length
+            val to = spoken * used / letters
+            caption(line, time(moment(from + 1)), time(moment(to)))
+        }
+        change(project.copy(texts = project.texts + captions))
+    }
+
+    fun track(startMs: Long, endMs: Long, x: Float, y: Float, save: (List<TrackPoint>) -> Unit) {
+        val snapshot = project
+        slow("جارٍ تتبع الحركة", { progress -> trackPoint(context, snapshot, startMs, endMs, x, y, progress) }) { path ->
+            if (path.size < 2) message = "ضع المؤشر على مقطع فيديو"
+            else save(path)
+        }
+    }
+
+    val askCaptionPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        if (it) autoCaptions() else message = "خدمة التعرف على الكلام تحتاج إذن الميكروفون"
     }
 
     fun split() {
@@ -775,6 +929,14 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
                                 player.play()
                             }
                             Chips(FONT_NAMES.indices.toList(), text.font, { FONT_NAMES[it] }) { updateText(text.copy(font = it)) }
+                            Text("تتبع الحركة: ضع النص فوق الشيء ثم اضغط تتبع", fontSize = 12.sp, color = Color.Gray)
+                            Row {
+                                OutlinedButton({
+                                    commitText()
+                                    track(text.startMs, text.endMs, text.x, text.y) { updateText(text.copy(path = it)) }
+                                }) { Text("◎ تتبع") }
+                                if (text.path.isNotEmpty()) TextButton({ updateText(text.copy(path = emptyList())) }) { Text("إلغاء التتبع") }
+                            }
                             ColorDots(text.color) { updateText(text.copy(color = it)) }
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text("خلفية", Modifier.weight(1f))
@@ -800,6 +962,12 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
                             Knob("المدة (ث)", (v.endMs - v.startMs) / 1000f, 0.5f..30f, {
                                 draftImage = v.copy(endMs = v.startMs + (it * 1000).toLong())
                             }) { commitImage() }
+                            Row {
+                                OutlinedButton({
+                                    track(v.startMs, v.endMs, v.x, v.y) { updateImage(v.copy(path = it)) }
+                                }) { Text("◎ تتبع الحركة") }
+                                if (v.path.isNotEmpty()) TextButton({ updateImage(v.copy(path = emptyList())) }) { Text("إلغاء التتبع") }
+                            }
                             TextButton({ change(project.copy(images = project.images.filter { it.id != v.id })) }) {
                                 Text("حذف الصورة", color = Color(0xFFFF6B6B))
                             }
@@ -824,6 +992,45 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
                         }) { Text("تطبيق كل المؤثرات على كل المقاطع") }
                     }
 
+                    Panel.SMART -> {
+                        Text("إزالة الخلفية (للأشخاص، مقطع حتى 15 ث)", fontSize = 12.sp, color = Color.Gray)
+                        ColorDots(removeColor) {
+                            removeColor = it
+                            removeImage = null
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton({ pickRemoveImage.launch(arrayOf("image/*")) }) {
+                                Text(if (removeImage == null) "صورة خلفية" else "✓ صورة")
+                            }
+                            Button({
+                                processClip("جارٍ إزالة الخلفية") { c, progress ->
+                                    removeBackground(context, c, removeColor, removeImage, progress)
+                                }
+                            }) { Text("إزالة الخلفية") }
+                        }
+                        Text("الصورة والصوت", fontSize = 12.sp, color = Color.Gray)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button({
+                                processClip("جارٍ تثبيت الفيديو") { c, progress -> stabilize(context, c, progress) }
+                            }) { Text("تثبيت الاهتزاز") }
+                            Button({ cleanAudio() }) { Text("إزالة الضوضاء") }
+                        }
+                        Text(
+                            if (sound != null) "الترجمة من الصوت المحدد: ${sound.name}" else "الترجمة من صوت المقطع الحالي",
+                            fontSize = 12.sp, color = Color.Gray
+                        )
+                        Chips(listOf("ar-IQ", "ar-SA", "en-US"), language, {
+                            when (it) { "ar-IQ" -> "عراقي"; "ar-SA" -> "عربي"; else -> "English" }
+                        }) { language = it }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button({
+                                if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) autoCaptions()
+                                else askCaptionPermission.launch(Manifest.permission.RECORD_AUDIO)
+                            }) { Text("ترجمة تلقائية") }
+                            OutlinedButton({ script = "" }) { Text("توزيع نص") }
+                        }
+                    }
+
                     Panel.RATIO -> Chips(Ratio.entries, project.ratio, { it.label }) { change(project.copy(ratio = it)) }
                     Panel.NONE -> Unit
                 }
@@ -845,8 +1052,25 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
             Tool(Icons.Filled.MusicNote, "الصوت", has, panel == Panel.AUDIO) { open(Panel.AUDIO) }
             Tool(Icons.Filled.TextFields, "النص", has, panel == Panel.TEXT) { open(Panel.TEXT) }
             Tool(Icons.Filled.Image, "صور", has, panel == Panel.LAYERS) { open(Panel.LAYERS) }
+            Tool(Icons.Filled.Psychology, "ذكاء", has, panel == Panel.SMART) { open(Panel.SMART) }
             Tool(Icons.Filled.AspectRatio, "الأبعاد", true, panel == Panel.RATIO) { open(Panel.RATIO) }
         }
+    }
+
+    script?.let { value ->
+        AlertDialog(
+            onDismissRequest = { script = null },
+            title = { Text("اكتب كلامك، كل سطر ترجمة") },
+            text = { OutlinedTextField(value, { script = it }, Modifier.fillMaxWidth().heightIn(min = 140.dp, max = 260.dp)) },
+            confirmButton = {
+                TextButton({
+                    val lines = value.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                    script = null
+                    if (lines.isNotEmpty()) spreadScript(lines)
+                }) { Text("توزيع على الكلام") }
+            },
+            dismissButton = { TextButton({ script = null }) { Text("إلغاء") } }
+        )
     }
 
     busy?.let {

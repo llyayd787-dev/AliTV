@@ -13,6 +13,7 @@ android {
         targetSdk = 35
         versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
         versionName = "0.1.$versionCode"
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     signingConfigs {
         if (keystorePath != null) create("release") {
@@ -40,6 +41,8 @@ android {
 }
 dependencies {
     val media3 = "1.5.1"
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
+    testImplementation("junit:junit:4.13.2")
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")

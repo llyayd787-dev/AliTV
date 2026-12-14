@@ -171,7 +171,8 @@ fun drawLayers(context: Context, canvas: Canvas, w: Float, h: Float, project: Pr
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         paint.alpha = (item.alpha * 255).toInt()
         canvas.save()
-        canvas.translate(w * item.x, h * item.y)
+        val (px, py) = positionAt(item.path, ms - item.startMs, item.x, item.y)
+        canvas.translate(w * px, h * py)
         canvas.rotate(item.rotation)
         canvas.drawBitmap(bitmap, null, RectF(-width / 2, -height / 2, width / 2, height / 2), paint)
         canvas.restore()
@@ -197,7 +198,8 @@ fun drawLayers(context: Context, canvas: Canvas, w: Float, h: Float, project: Pr
             }
         }
         canvas.save()
-        canvas.translate(w * t.x, h * t.y + dy)
+        val (px, py) = positionAt(t.path, ms - t.startMs, t.x, t.y)
+        canvas.translate(w * px, h * py + dy)
         canvas.scale(scale, scale)
         canvas.saveLayerAlpha(-w, -h, w, h, (alpha * 255).toInt())
         if (t.boxed) {

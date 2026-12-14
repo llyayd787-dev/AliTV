@@ -129,6 +129,20 @@ data class Clip(
     val durationMs: Long get() = ((endMs - startMs) / speed).toLong().coerceAtLeast(1L)
 }
 
+/** Where a tracked layer is, [t] milliseconds after it appears. */
+data class TrackPoint(val t: Long, val x: Float, val y: Float)
+
+fun positionAt(path: List<TrackPoint>, t: Long, x: Float, y: Float): Pair<Float, Float> {
+    if (path.isEmpty()) return x to y
+    val next = path.indexOfFirst { it.t >= t }
+    if (next == 0) return path[0].x to path[0].y
+    if (next < 0) return path.last().x to path.last().y
+    val a = path[next - 1]
+    val b = path[next]
+    val k = (t - a.t).toFloat() / (b.t - a.t).coerceAtLeast(1)
+    return a.x + (b.x - a.x) * k to a.y + (b.y - a.y) * k
+}
+
 data class TextItem(
     val id: String = newId(),
     val text: String,
@@ -142,7 +156,8 @@ data class TextItem(
     val x: Float = 0.5f,
     val font: Int = 0,
     val boxed: Boolean = false,
-    val anim: TextAnim = TextAnim.NONE
+    val anim: TextAnim = TextAnim.NONE,
+    val path: List<TrackPoint> = emptyList()
 )
 
 /** A picture layered over the video. [scale] is its width as a fraction of the frame width. */
@@ -155,7 +170,8 @@ data class ImageItem(
     val y: Float = 0.4f,
     val scale: Float = 0.5f,
     val rotation: Float = 0f,
-    val alpha: Float = 1f
+    val alpha: Float = 1f,
+    val path: List<TrackPoint> = emptyList()
 )
 
 /** A sound effect, voice-over or extra audio file placed on the timeline. */
@@ -258,7 +274,13 @@ private fun clipFrom(o: JSONObject) = Clip(
     look = lookFrom(o.optJSONObject("look"))
 )
 
+private fun pathToJson(path: List<TrackPoint>) =
+    JSONArray(path.map { JSONObject().put("t", it.t).put("x", it.x.toDouble()).put("y", it.y.toDouble()) })
+
+private fun pathFrom(a: JSONArray?) = (a ?: JSONArray()).mapObjects { TrackPoint(it.getLong("t"), it.float("x"), it.float("y")) }
+
 private fun TextItem.toJson() = JSONObject()
+    .put("path", pathToJson(path))
     .put("id", id).put("text", text).put("start", startMs).put("end", endMs)
     .put("y", y.toDouble()).put("size", size.toDouble()).put("color", color)
     .put("x", x.toDouble()).put("font", font).put("boxed", boxed).put("anim", anim.name)
@@ -266,16 +288,17 @@ private fun TextItem.toJson() = JSONObject()
 private fun textFrom(o: JSONObject) = TextItem(
     o.getString("id"), o.getString("text"), o.getLong("start"), o.getLong("end"),
     o.float("y", 0.75f), o.float("size", 0.08f), o.getInt("color"),
-    o.float("x", 0.5f), o.optInt("font"), o.optBoolean("boxed"), TextAnim.valueOf(o.optString("anim", "NONE"))
+    o.float("x", 0.5f), o.optInt("font"), o.optBoolean("boxed"), TextAnim.valueOf(o.optString("anim", "NONE")), pathFrom(o.optJSONArray("path"))
 )
 
 private fun ImageItem.toJson() = JSONObject()
+    .put("path", pathToJson(path))
     .put("id", id).put("uri", uri).put("start", startMs).put("end", endMs).put("x", x.toDouble()).put("y", y.toDouble())
     .put("scale", scale.toDouble()).put("rotation", rotation.toDouble()).put("alpha", alpha.toDouble())
 
 private fun imageFrom(o: JSONObject) = ImageItem(
     o.getString("id"), o.getString("uri"), o.getLong("start"), o.getLong("end"), o.float("x", 0.5f),
-    o.float("y", 0.4f), o.float("scale", 0.5f), o.float("rotation"), o.float("alpha", 1f)
+    o.float("y", 0.4f), o.float("scale", 0.5f), o.float("rotation"), o.float("alpha", 1f), pathFrom(o.optJSONArray("path"))
 )
 
 private fun SoundItem.toJson() = JSONObject()

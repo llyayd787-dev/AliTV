@@ -122,9 +122,10 @@ private class LayersOverlay(
     override fun getBitmap(presentationTimeUs: Long): Bitmap {
         val ms = presentationTimeUs / 1000
         // Redraw only when the visible texts change or one of them is animating.
-        val pictures = project.images.filter { ms >= it.startMs && ms < it.endMs }.joinToString { it.id }
+        val pictures = project.images.filter { ms >= it.startMs && ms < it.endMs }
+            .joinToString { if (it.path.isEmpty()) it.id else "${it.id}@$ms" }
         val newKey = pictures + "|" + project.texts.filter { ms >= it.startMs && ms < it.endMs }.joinToString {
-            val moving = it.anim != TextAnim.NONE && ms - it.startMs < TEXT_ANIM_MS + 50
+            val moving = it.path.isNotEmpty() || (it.anim != TextAnim.NONE && ms - it.startMs < TEXT_ANIM_MS + 50)
             if (moving) "${it.id}@$ms" else it.id
         }
         if (newKey != key) {
