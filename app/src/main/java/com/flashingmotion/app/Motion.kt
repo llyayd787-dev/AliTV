@@ -1,6 +1,11 @@
 package com.flashingmotion.app
 
+import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.ImageDecoder
+import android.net.Uri
+import android.util.LruCache
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
@@ -145,7 +150,32 @@ fun textPaint(color: Int, sizePx: Float, font: Int = 0) = TextPaint(Paint.ANTI_A
 
 const val TEXT_ANIM_MS = 400L
 
-fun drawTexts(canvas: Canvas, w: Float, h: Float, project: Project, ms: Long, signature: Boolean) {
+private val images = LruCache<String, Bitmap>(12)
+
+fun loadImage(context: Context, uri: String): Bitmap? = images.get(uri) ?: runCatching {
+    ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, Uri.parse(uri))) { decoder, info, _ ->
+        // Software bitmaps can be drawn on any canvas; very large photos are reduced.
+        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        val longest = maxOf(info.size.width, info.size.height)
+        if (longest > 1440) decoder.setTargetSampleSize(longest / 1440 + 1)
+    }
+}.getOrNull()?.also { images.put(uri, it) }
+
+/** Draws every layer above the video: pictures, texts and the signature. */
+fun drawLayers(context: Context, canvas: Canvas, w: Float, h: Float, project: Project, ms: Long, signature: Boolean) {
+    for (item in project.images) {
+        if (ms < item.startMs || ms >= item.endMs) continue
+        val bitmap = loadImage(context, item.uri) ?: continue
+        val width = w * item.scale
+        val height = width * bitmap.height / bitmap.width
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        paint.alpha = (item.alpha * 255).toInt()
+        canvas.save()
+        canvas.translate(w * item.x, h * item.y)
+        canvas.rotate(item.rotation)
+        canvas.drawBitmap(bitmap, null, RectF(-width / 2, -height / 2, width / 2, height / 2), paint)
+        canvas.restore()
+    }
     for (t in project.texts) {
         if (ms < t.startMs || ms >= t.endMs) continue
         val p = ((ms - t.startMs).toFloat() / TEXT_ANIM_MS).coerceIn(0f, 1f)

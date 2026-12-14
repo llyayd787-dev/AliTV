@@ -102,6 +102,33 @@ data class TextItem(
     val anim: TextAnim = TextAnim.NONE
 )
 
+/** A picture layered over the video. [scale] is its width as a fraction of the frame width. */
+data class ImageItem(
+    val id: String = newId(),
+    val uri: String,
+    val startMs: Long,
+    val endMs: Long,
+    val x: Float = 0.5f,
+    val y: Float = 0.4f,
+    val scale: Float = 0.5f,
+    val rotation: Float = 0f,
+    val alpha: Float = 1f
+)
+
+/** A sound effect, voice-over or extra audio file placed on the timeline. */
+data class SoundItem(
+    val id: String = newId(),
+    val uri: String,
+    val name: String,
+    val startMs: Long,
+    val sourceMs: Long,
+    val trimStartMs: Long = 0,
+    val trimEndMs: Long = sourceMs,
+    val volume: Float = 1f
+) {
+    val durationMs: Long get() = (trimEndMs - trimStartMs).coerceAtLeast(1L)
+}
+
 data class Project(
     val id: String = newId(),
     val name: String,
@@ -111,7 +138,11 @@ data class Project(
     val texts: List<TextItem> = emptyList(),
     val music: String? = null,
     val musicVolume: Float = 0.8f,
-    val musicFade: Boolean = true
+    val musicFade: Boolean = true,
+    /** Where playback of the song begins. */
+    val musicStartMs: Long = 0,
+    val images: List<ImageItem> = emptyList(),
+    val sounds: List<SoundItem> = emptyList()
 ) {
     val durationMs: Long get() = clips.sumOf { it.durationMs }
 
@@ -170,6 +201,24 @@ private fun textFrom(o: JSONObject) = TextItem(
     o.float("x", 0.5f), o.optInt("font"), o.optBoolean("boxed"), TextAnim.valueOf(o.optString("anim", "NONE"))
 )
 
+private fun ImageItem.toJson() = JSONObject()
+    .put("id", id).put("uri", uri).put("start", startMs).put("end", endMs).put("x", x.toDouble()).put("y", y.toDouble())
+    .put("scale", scale.toDouble()).put("rotation", rotation.toDouble()).put("alpha", alpha.toDouble())
+
+private fun imageFrom(o: JSONObject) = ImageItem(
+    o.getString("id"), o.getString("uri"), o.getLong("start"), o.getLong("end"), o.float("x", 0.5f),
+    o.float("y", 0.4f), o.float("scale", 0.5f), o.float("rotation"), o.float("alpha", 1f)
+)
+
+private fun SoundItem.toJson() = JSONObject()
+    .put("id", id).put("uri", uri).put("name", name).put("start", startMs).put("source", sourceMs)
+    .put("trimStart", trimStartMs).put("trimEnd", trimEndMs).put("volume", volume.toDouble())
+
+private fun soundFrom(o: JSONObject) = SoundItem(
+    o.getString("id"), o.getString("uri"), o.getString("name"), o.getLong("start"), o.getLong("source"),
+    o.getLong("trimStart"), o.getLong("trimEnd"), o.float("volume", 1f)
+)
+
 private fun <T> JSONArray.mapObjects(f: (JSONObject) -> T): List<T> = (0 until length()).map { f(getJSONObject(it)) }
 
 class Store(private val context: Context) {
@@ -184,7 +233,9 @@ class Store(private val context: Context) {
         return Project(
             o.getString("id"), o.getString("name"), o.getLong("updated"), Ratio.valueOf(o.getString("ratio")),
             o.getJSONArray("clips").mapObjects(::clipFrom), o.getJSONArray("texts").mapObjects(::textFrom),
-            o.optString("music").ifEmpty { null }, o.optDouble("musicVolume", 0.8).toFloat(), o.optBoolean("musicFade", true)
+            o.optString("music").ifEmpty { null }, o.optDouble("musicVolume", 0.8).toFloat(), o.optBoolean("musicFade", true), o.optLong("musicStart"),
+            (o.optJSONArray("images") ?: JSONArray()).mapObjects(::imageFrom),
+            (o.optJSONArray("sounds") ?: JSONArray()).mapObjects(::soundFrom)
         )
     }
 
@@ -192,7 +243,8 @@ class Store(private val context: Context) {
         val o = JSONObject()
             .put("id", p.id).put("name", p.name).put("updated", System.currentTimeMillis()).put("ratio", p.ratio.name)
             .put("clips", JSONArray(p.clips.map { it.toJson() })).put("texts", JSONArray(p.texts.map { it.toJson() }))
-            .put("music", p.music ?: "").put("musicVolume", p.musicVolume.toDouble()).put("musicFade", p.musicFade)
+            .put("music", p.music ?: "").put("musicVolume", p.musicVolume.toDouble()).put("musicFade", p.musicFade).put("musicStart", p.musicStartMs)
+            .put("images", JSONArray(p.images.map { it.toJson() })).put("sounds", JSONArray(p.sounds.map { it.toJson() }))
         val tmp = File(dir, "${p.id}.tmp")
         tmp.writeText(o.toString())
         tmp.renameTo(File(dir, "${p.id}.json"))

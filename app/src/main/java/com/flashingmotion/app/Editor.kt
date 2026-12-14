@@ -2,7 +2,9 @@
 
 package com.flashingmotion.app
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
@@ -54,7 +56,7 @@ private fun mediaItem(clip: Clip) = MediaItem.Builder()
     )
     .build()
 
-private enum class Panel { NONE, EDIT, SPEED, MOTION, TRANSITION, COLOR, AUDIO, TEXT, RATIO }
+private enum class Panel { NONE, EDIT, SPEED, MOTION, TRANSITION, COLOR, AUDIO, TEXT, LAYERS, RATIO }
 
 private val SPEED_CURVES = listOf(
     "بطل" to listOf(2f, 1.25f, 0.5f, 0.5f, 1.25f, 2f),
@@ -81,6 +83,12 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
     // Unsaved values while a slider is moving, so the preview updates live.
     var draftClip by remember { mutableStateOf<Clip?>(null) }
     var draftText by remember { mutableStateOf<TextItem?>(null) }
+    var draftImage by remember { mutableStateOf<ImageItem?>(null) }
+    var draftSound by remember { mutableStateOf<SoundItem?>(null) }
+    var imageId by remember { mutableStateOf<String?>(null) }
+    var soundId by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf<String?>(null) }
+    var recordingFrom by remember { mutableStateOf<Long?>(null) }
     var showExport by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf<Int?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -89,12 +97,18 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
     val player = remember { ExoPlayer.Builder(context).build() }
     val musicPlayer = remember { ExoPlayer.Builder(context).build().apply { repeatMode = Player.REPEAT_MODE_ONE } }
     val exporter = remember { Exporter(context) }
+    val recorder = remember { VoiceRecorder(context) }
+    val soundPlayers = remember { HashMap<String, Pair<String, ExoPlayer>>() }
     val view = LocalView.current
 
     val shown = project.copy(
         clips = project.clips.map { if (it.id == draftClip?.id) draftClip!! else it },
-        texts = project.texts.map { if (it.id == draftText?.id) draftText!! else it }
+        texts = project.texts.map { if (it.id == draftText?.id) draftText!! else it },
+        images = project.images.map { if (it.id == draftImage?.id) draftImage!! else it },
+        sounds = project.sounds.map { if (it.id == draftSound?.id) draftSound!! else it }
     )
+    val image = shown.images.firstOrNull { it.id == imageId }
+    val sound = shown.sounds.firstOrNull { it.id == soundId }
     val selected = shown.indexAt(position)
     val clip = shown.clips.getOrNull(selected)
     val text = shown.texts.firstOrNull { it.id == textId }
@@ -104,6 +118,8 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
             player.release()
             musicPlayer.release()
             exporter.cancel()
+            recorder.stop()
+            soundPlayers.values.forEach { it.second.release() }
             view.keepScreenOn = false
         }
     }
@@ -111,6 +127,8 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
     fun change(next: Project) {
         draftClip = null
         draftText = null
+        draftImage = null
+        draftSound = null
         if (next == project) return
         undo.add(project)
         if (undo.size > 60) undo.removeAt(0)
@@ -123,6 +141,95 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
     fun updateText(t: TextItem) = change(project.copy(texts = project.texts.map { if (it.id == t.id) t else it }))
     fun commitClip() { draftClip?.let { update(it) } }
     fun commitText() { draftText?.let { updateText(it) } }
+    fun updateImage(v: ImageItem) = change(project.copy(images = project.images.map { if (it.id == v.id) v else it }))
+    fun updateSound(v: SoundItem) = change(project.copy(sounds = project.sounds.map { if (it.id == v.id) v else it }))
+    fun commitImage() { draftImage?.let { updateImage(it) } }
+    fun commitSound() { draftSound?.let { updateSound(it) } }
+
+    fun addSound(uri: Uri, name: String, at: Long) {
+        val length = videoDuration(context, uri)
+        if (length < 50) {
+            message = "تعذر فتح الصوت"
+            return
+        }
+        val item = SoundItem(uri = uri.toString(), name = name, startMs = at, sourceMs = length)
+        change(project.copy(sounds = project.sounds + item))
+        soundId = item.id
+    }
+
+    fun stopRecording() {
+        val from = recordingFrom ?: return
+        recordingFrom = null
+        player.pause()
+        val uri = recorder.stop()
+        if (uri != null) addSound(uri, "🎙 تعليق", from) else message = "التسجيل قصير جداً"
+    }
+
+    fun startRecording() {
+        if (recorder.start()) {
+            recordingFrom = position
+            player.play()
+        } else message = "تعذر تشغيل الميكروفون"
+    }
+    val askMicrophone = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        if (it) startRecording() else message = "اسمح باستخدام الميكروفون لتسجيل التعليق"
+    }
+
+    fun freeze() {
+        val i = project.indexAt(position)
+        val c = project.clips.getOrNull(i) ?: return
+        val at = (c.startMs + ((position - project.startOf(i)) * c.speed).toLong()).coerceIn(c.startMs, c.endMs - 1)
+        player.pause()
+        busy = "جارٍ تجميد اللقطة…"
+        makeFreeze(context, c.uri, at) { uri ->
+            busy = null
+            val index = project.clips.indexOfFirst { it.id == c.id }
+            if (uri == null || index < 0) message = "تعذر تجميد اللقطة"
+            else {
+                val still = Clip(
+                    uri = uri.toString(), sourceMs = FREEZE_MAX_MS, startMs = 0, endMs = 2000,
+                    filter = c.filter, adjust = c.adjust
+                )
+                val parts = when {
+                    at - c.startMs < 100 -> listOf(still, c)
+                    c.endMs - at < 100 -> listOf(c, still)
+                    else -> listOf(
+                        c.copy(endMs = at, fadeOutMs = 0), still,
+                        c.copy(id = newId(), startMs = at, transition = Transition.NONE, fadeInMs = 0)
+                    )
+                }
+                change(project.copy(clips = project.clips.take(index) + parts + project.clips.drop(index + 1)))
+            }
+        }
+    }
+
+    fun reverse() {
+        val c = project.clips.getOrNull(project.indexAt(position)) ?: return
+        if (c.endMs - c.startMs > REVERSE_MAX_MS) {
+            message = "العكس يدعم مقاطع حتى 10 ثوانٍ. قسّم المقطع أولاً"
+            return
+        }
+        player.pause()
+        busy = "جارٍ عكس المقطع…"
+        view.keepScreenOn = true
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val uri = makeReverse(context, c.uri, c.startMs, c.endMs) { busy = "جارٍ عكس المقطع… $it%" }
+                    uri to videoDuration(context, uri)
+                }
+            }
+            busy = null
+            view.keepScreenOn = false
+            result.onSuccess { (uri, length) ->
+                val reversed = c.copy(
+                    id = newId(), uri = uri.toString(), sourceMs = length, startMs = 0, endMs = length,
+                    keyframes = emptyList()
+                )
+                change(project.copy(clips = project.clips.map { if (it.id == c.id) reversed else it }))
+            }.onFailure { message = "تعذر عكس المقطع: ${it.message}" }
+        }
+    }
 
     fun seek(ms: Long) {
         if (project.clips.isEmpty()) {
@@ -147,12 +254,28 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
         seek(position)
     }
 
-    LaunchedEffect(project.music) {
+    LaunchedEffect(project.music, project.musicStartMs) {
         val music = project.music
         if (music == null) musicPlayer.clearMediaItems()
         else {
-            musicPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(music)))
+            val from = MediaItem.ClippingConfiguration.Builder().setStartPositionMs(project.musicStartMs).build()
+            musicPlayer.setMediaItem(MediaItem.Builder().setUri(Uri.parse(music)).setClippingConfiguration(from).build())
             musicPlayer.prepare()
+        }
+    }
+
+    // One small player per sound on the timeline.
+    LaunchedEffect(project.sounds) {
+        val wanted = project.sounds.associateBy { it.id }
+        val keys = wanted.mapValues { "${it.value.uri}|${it.value.trimStartMs}|${it.value.trimEndMs}" }
+        soundPlayers.keys.filter { soundPlayers[it]?.first != keys[it] }.forEach { soundPlayers.remove(it)?.second?.release() }
+        wanted.values.filter { it.id !in soundPlayers }.forEach { s ->
+            val range = MediaItem.ClippingConfiguration.Builder()
+                .setStartPositionMs(s.trimStartMs).setEndPositionMs(s.trimEndMs).build()
+            val p = ExoPlayer.Builder(context).build()
+            p.setMediaItem(MediaItem.Builder().setUri(Uri.parse(s.uri)).setClippingConfiguration(range).build())
+            p.prepare()
+            soundPlayers[s.id] = keys.getValue(s.id) to p
         }
     }
 
@@ -171,7 +294,23 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
                 val fade = if (project.musicFade) fadeGain(position, project.durationMs, 800, 1500) else 1f
                 musicPlayer.volume = (project.musicVolume * fade).coerceIn(0f, 1f)
             }
+            val recording = recordingFrom != null
+            if (recording) {
+                // Keep the speakers quiet so they are not picked up by the microphone.
+                player.volume = 0f
+                musicPlayer.volume = 0f
+            }
+            for (s in project.sounds) {
+                val p = soundPlayers[s.id]?.second ?: continue
+                val local = position - s.startMs
+                if (player.isPlaying && !recording && local >= 0 && local < s.durationMs) {
+                    p.volume = s.volume
+                    if (!p.playWhenReady || abs(p.currentPosition - local) > 350) p.seekTo(local)
+                    p.playWhenReady = true
+                } else p.playWhenReady = false
+            }
             if (player.playbackState == Player.STATE_ENDED && playing) {
+                stopRecording()
                 player.pause()
                 seek(0)
             }
@@ -203,6 +342,21 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
         if (uri != null) {
             take(uri)
             change(project.copy(music = uri.toString()))
+        }
+    }
+
+    val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            take(uri)
+            val item = ImageItem(uri = uri.toString(), startMs = position, endMs = position + 3000)
+            change(project.copy(images = project.images + item))
+            imageId = item.id
+        }
+    }
+    val pickSound = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            take(uri)
+            addSound(uri, "♪ صوت", position)
         }
     }
 
@@ -324,6 +478,11 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
                 Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, "تشغيل")
             }
             Text("${formatTime(position)} / ${formatTime(shown.durationMs)}", Modifier.weight(1f), fontSize = 12.sp)
+            if (recordingFrom != null) {
+                Button({ stopRecording() }, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE5383B))) {
+                    Text("■ إيقاف التسجيل")
+                }
+            }
             IconButton({ split() }, enabled = clip != null) { Icon(Icons.Filled.ContentCut, "تقسيم") }
             IconButton({ zoom = (zoom / 1.6f).coerceAtLeast(8f) }) { Icon(Icons.Filled.ZoomOut, "تصغير الخط الزمني") }
             IconButton({ zoom = (zoom * 1.6f).coerceAtMost(220f) }) { Icon(Icons.Filled.ZoomIn, "تكبير الخط الزمني") }
@@ -349,6 +508,19 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
                 project.texts.firstOrNull { it.id == id }?.let { seek(it.startMs + TEXT_ANIM_MS) }
             },
             onMoveText = { updateText(it) },
+            selectedImage = imageId,
+            onSelectImage = { id ->
+                imageId = id
+                panel = Panel.LAYERS
+                project.images.firstOrNull { it.id == id }?.let { seek(it.startMs) }
+            },
+            onMoveImage = { updateImage(it) },
+            selectedSound = soundId,
+            onSelectSound = {
+                soundId = it
+                panel = Panel.AUDIO
+            },
+            onMoveSound = { updateSound(it) },
             onMusic = { panel = Panel.AUDIO },
             onAdd = { pickVideos.launch(arrayOf("video/*")) }
         )
@@ -372,6 +544,8 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
                                 change(project.copy(clips = list))
                             }
                         }
+                        Tool(Icons.Filled.AcUnit, "تجميد", has) { freeze() }
+                        Tool(Icons.Filled.FastRewind, "عكس", has) { reverse() }
                         Tool(Icons.Filled.Delete, "حذف", has) {
                             clip?.let { change(project.copy(clips = project.clips.filter { c -> c.id != it.id })) }
                         }
@@ -446,15 +620,61 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
                             Knob("Fade In", c.fadeInMs / 1000f, 0f..3f, { draftClip = c.copy(fadeInMs = (it * 1000).toLong()) }) { commitClip() }
                             Knob("Fade Out", c.fadeOutMs / 1000f, 0f..3f, { draftClip = c.copy(fadeOutMs = (it * 1000).toLong()) }) { commitClip() }
                         }
+                        Text("تعليق صوتي ومؤثرات (تُضاف عند المؤشر)", fontSize = 12.sp, color = Color.Gray)
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button({
+                                if (recordingFrom != null) stopRecording()
+                                else if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startRecording()
+                                else askMicrophone.launch(Manifest.permission.RECORD_AUDIO)
+                            }) { Text(if (recordingFrom == null) "🎙 تسجيل" else "■ إيقاف") }
+                            OutlinedButton({ pickSound.launch(arrayOf("audio/*")) }) { Text("ملف صوتي") }
+                        }
+                        Chips(SoundEffect.entries, null, { it.label }) { addSound(it.create(context), it.label, position) }
+                        sound?.let { s ->
+                            Text("المحدد: ${s.name}", fontSize = 12.sp, color = Accent)
+                            Knob("المستوى", s.volume, 0f..1f, { draftSound = s.copy(volume = it) }) { commitSound() }
+                            val length = s.sourceMs / 1000f
+                            Knob("البداية", s.trimStartMs / 1000f, 0f..length, {
+                                draftSound = s.copy(trimStartMs = (it * 1000).toLong().coerceIn(0L, (s.trimEndMs - 100).coerceAtLeast(0L)))
+                            }) { commitSound() }
+                            Knob("النهاية", s.trimEndMs / 1000f, 0f..length, {
+                                draftSound = s.copy(trimEndMs = (it * 1000).toLong().coerceIn((s.trimStartMs + 100).coerceAtMost(s.sourceMs), s.sourceMs))
+                            }) { commitSound() }
+                            Row {
+                                TextButton({
+                                    val at = position - s.startMs
+                                    if (at < 100 || s.durationMs - at < 100) message = "ضع المؤشر داخل الصوت"
+                                    else {
+                                        val cut = s.trimStartMs + at
+                                        val second = s.copy(id = newId(), startMs = position, trimStartMs = cut)
+                                        change(project.copy(sounds = project.sounds.flatMap {
+                                            if (it.id == s.id) listOf(s.copy(trimEndMs = cut), second) else listOf(it)
+                                        }))
+                                    }
+                                }) { Text("تقسيم عند المؤشر") }
+                                TextButton({
+                                    change(project.copy(sounds = project.sounds.filter { it.id != s.id }))
+                                }) { Text("حذف", color = Color(0xFFFF6B6B)) }
+                            }
+                        }
                         Text("الموسيقى", fontSize = 12.sp, color = Color.Gray)
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button({ pickMusic.launch(arrayOf("audio/*")) }) { Text("ملف صوتي") }
                             OutlinedButton({ pickMusic.launch(arrayOf("video/*")) }) { Text("استخراج من فيديو") }
-                            if (project.music != null) TextButton({ change(project.copy(music = null)) }) { Text("إزالة") }
+                            if (project.music != null) TextButton({ change(project.copy(music = null, musicStartMs = 0)) }) { Text("إزالة") }
                         }
                         if (project.music != null) {
                             var level by remember(project.musicVolume) { mutableFloatStateOf(project.musicVolume) }
                             Knob("المستوى", level, 0f..1f, { level = it }) { change(project.copy(musicVolume = level)) }
+                            val songLength by produceState(0L, project.music) {
+                                value = withContext(Dispatchers.IO) { videoDuration(context, Uri.parse(project.music)) }
+                            }
+                            if (songLength > 1000) {
+                                var from by remember(project.musicStartMs) { mutableFloatStateOf(project.musicStartMs / 1000f) }
+                                Knob("تبدأ من (ث)", from, 0f..(songLength - 500) / 1000f, { from = it }) {
+                                    change(project.copy(musicStartMs = (from * 1000).toLong()))
+                                }
+                            }
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text("تلاشي البداية والنهاية", Modifier.weight(1f))
                                 Switch(project.musicFade, { change(project.copy(musicFade = it)) })
@@ -497,6 +717,23 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
                         }
                     }
 
+                    Panel.LAYERS -> {
+                        Button({ pickImage.launch(arrayOf("image/*")) }) { Text("+ صورة فوق الفيديو") }
+                        image?.let { v ->
+                            Knob("الحجم", v.scale, 0.05f..1.5f, { draftImage = v.copy(scale = it) }) { commitImage() }
+                            Knob("أفقي", v.x, 0f..1f, { draftImage = v.copy(x = it) }) { commitImage() }
+                            Knob("عمودي", v.y, 0f..1f, { draftImage = v.copy(y = it) }) { commitImage() }
+                            Knob("الدوران", v.rotation, -180f..180f, { draftImage = v.copy(rotation = it) }) { commitImage() }
+                            Knob("الشفافية", v.alpha, 0.05f..1f, { draftImage = v.copy(alpha = it) }) { commitImage() }
+                            Knob("المدة (ث)", (v.endMs - v.startMs) / 1000f, 0.5f..30f, {
+                                draftImage = v.copy(endMs = v.startMs + (it * 1000).toLong())
+                            }) { commitImage() }
+                            TextButton({ change(project.copy(images = project.images.filter { it.id != v.id })) }) {
+                                Text("حذف الصورة", color = Color(0xFFFF6B6B))
+                            }
+                        }
+                    }
+
                     Panel.RATIO -> Chips(Ratio.entries, project.ratio, { it.label }) { change(project.copy(ratio = it)) }
                     Panel.NONE -> Unit
                 }
@@ -516,8 +753,18 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
             Tool(Icons.Filled.Palette, "الألوان", has, panel == Panel.COLOR) { open(Panel.COLOR) }
             Tool(Icons.Filled.MusicNote, "الصوت", has, panel == Panel.AUDIO) { open(Panel.AUDIO) }
             Tool(Icons.Filled.TextFields, "النص", has, panel == Panel.TEXT) { open(Panel.TEXT) }
+            Tool(Icons.Filled.Image, "صور", has, panel == Panel.LAYERS) { open(Panel.LAYERS) }
             Tool(Icons.Filled.AspectRatio, "الأبعاد", true, panel == Panel.RATIO) { open(Panel.RATIO) }
         }
+    }
+
+    busy?.let {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text(it) },
+            text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
+            confirmButton = {}
+        )
     }
 
     if (showExport) ExportDialog(project, { showExport = false }) { export(it) }
@@ -565,6 +812,7 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
 
 @Composable
 private fun Preview(player: ExoPlayer, project: Project, position: Long, signature: Boolean) {
+    val context = LocalContext.current
     val ratio = project.ratio.width.toFloat() / project.ratio.height
     val clip = project.clips.getOrNull(project.indexAt(position))
     val frame = frameAt(project, position)
@@ -594,7 +842,7 @@ private fun Preview(player: ExoPlayer, project: Project, position: Long, signatu
             androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
                 if (frame.black > 0f) drawRect(Color.Black, alpha = frame.black)
                 if (frame.white > 0f) drawRect(Color.White, alpha = frame.white)
-                drawIntoCanvas { drawTexts(it.nativeCanvas, size.width, size.height, project, position, signature) }
+                drawIntoCanvas { drawLayers(context, it.nativeCanvas, size.width, size.height, project, position, signature) }
             }
         }
     }

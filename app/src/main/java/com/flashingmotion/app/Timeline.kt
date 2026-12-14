@@ -88,6 +88,12 @@ fun Timeline(
     onTrim: (Clip) -> Unit,
     onSelectText: (String) -> Unit,
     onMoveText: (TextItem) -> Unit,
+    selectedImage: String?,
+    onSelectImage: (String) -> Unit,
+    onMoveImage: (ImageItem) -> Unit,
+    selectedSound: String?,
+    onSelectSound: (String) -> Unit,
+    onMoveSound: (SoundItem) -> Unit,
     onMusic: () -> Unit,
     onAdd: () -> Unit
 ) {
@@ -115,7 +121,8 @@ fun Timeline(
     val total = width(project.durationMs)
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-        BoxWithConstraints(Modifier.fillMaxWidth().height(132.dp)) {
+        val lanes = (if (project.images.isEmpty()) 0 else 28) + (if (project.sounds.isEmpty()) 0 else 28)
+        BoxWithConstraints(Modifier.fillMaxWidth().height((132 + lanes).dp)) {
             val half = maxWidth / 2
             Row(Modifier.fillMaxSize().horizontalScroll(scroll)) {
                 Spacer(Modifier.width(half))
@@ -127,10 +134,37 @@ fun Timeline(
                             }
                         }
                     }
+                    if (project.images.isNotEmpty()) {
+                        Box(Modifier.width(total).height(24.dp)) {
+                            project.images.forEach { item ->
+                                key(item.id) {
+                                    LaneBlock(
+                                        "🖼 صورة", Color(0xFFB8702A), item.startMs, item.endMs - item.startMs,
+                                        item.id == selectedImage, dpPerSecond, { onSelectImage(item.id) }
+                                    ) { onMoveImage(item.copy(startMs = it, endMs = it + item.endMs - item.startMs)) }
+                                }
+                            }
+                        }
+                    }
                     Box(Modifier.width(total).height(28.dp)) {
-                        project.texts.forEach { text ->
-                            key(text.id) {
-                                TextBlock(text, text.id == selectedText, dpPerSecond, onSelectText, onMoveText)
+                        project.texts.forEach { item ->
+                            key(item.id) {
+                                LaneBlock(
+                                    item.text, Color(0xFF7A3FB8), item.startMs, item.endMs - item.startMs,
+                                    item.id == selectedText, dpPerSecond, { onSelectText(item.id) }
+                                ) { onMoveText(item.copy(startMs = it, endMs = it + item.endMs - item.startMs)) }
+                            }
+                        }
+                    }
+                    if (project.sounds.isNotEmpty()) {
+                        Box(Modifier.width(total).height(24.dp)) {
+                            project.sounds.forEach { item ->
+                                key(item.id) {
+                                    LaneBlock(
+                                        item.name, Color(0xFF2A6FB8), item.startMs, item.durationMs,
+                                        item.id == selectedSound, dpPerSecond, { onSelectSound(item.id) }
+                                    ) { onMoveSound(item.copy(startMs = it)) }
+                                }
                             }
                         }
                     }
@@ -208,35 +242,39 @@ private fun Handle(modifier: Modifier) {
     }
 }
 
+/** A block on one of the upper lanes; drag it sideways to move it in time. */
 @Composable
-private fun TextBlock(
-    text: TextItem,
+private fun LaneBlock(
+    label: String,
+    color: Color,
+    startMs: Long,
+    durationMs: Long,
     selected: Boolean,
     dpPerSecond: Float,
-    onSelect: (String) -> Unit,
-    onMove: (TextItem) -> Unit
+    onSelect: () -> Unit,
+    onMoved: (Long) -> Unit
 ) {
     val pxPerMs = with(LocalDensity.current) { dpPerSecond.dp.toPx() } / 1000f
-    var delta by remember(text) { mutableFloatStateOf(0f) }
-    val current by rememberUpdatedState(text)
+    var delta by remember(startMs, durationMs) { mutableFloatStateOf(0f) }
+    val current by rememberUpdatedState(startMs)
+    val moved by rememberUpdatedState(onMoved)
     val scale by rememberUpdatedState(pxPerMs)
     val state = rememberDraggableState { delta += it / scale }
-    val start = (text.startMs + delta).toLong().coerceAtLeast(0L)
+    val start = (startMs + delta).toLong().coerceAtLeast(0L)
 
     Box(
         Modifier.offset(x = (start / 1000f * dpPerSecond).dp)
-            .width(((text.endMs - text.startMs) / 1000f * dpPerSecond).dp)
+            .width((durationMs / 1000f * dpPerSecond).dp)
             .fillMaxHeight()
             .clip(RoundedCornerShape(6.dp))
-            .background(Color(0xFF7A3FB8))
+            .background(color)
             .border(if (selected) 2.dp else 0.dp, if (selected) Color.White else Color.Transparent, RoundedCornerShape(6.dp))
-            .clickable { onSelect(text.id) }
+            .clickable(onClick = onSelect)
             .draggable(state, Orientation.Horizontal, onDragStopped = {
-                val from = (current.startMs + delta).toLong().coerceAtLeast(0L)
-                onMove(current.copy(startMs = from, endMs = from + current.endMs - current.startMs))
+                moved((current + delta).toLong().coerceAtLeast(0L))
             }),
         contentAlignment = Alignment.CenterStart
     ) {
-        Text(text.text, Modifier.padding(horizontal = 6.dp), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(label, Modifier.padding(horizontal = 6.dp), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

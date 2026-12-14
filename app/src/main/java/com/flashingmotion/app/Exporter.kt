@@ -109,7 +109,8 @@ private fun rgbEffect(m: FloatArray): RgbMatrix {
     return RgbMatrix { _, _ -> gl }
 }
 
-private class TextsOverlay(
+private class LayersOverlay(
+    private val context: Context,
     private val project: Project,
     private val signature: Boolean,
     private val width: Int,
@@ -121,14 +122,15 @@ private class TextsOverlay(
     override fun getBitmap(presentationTimeUs: Long): Bitmap {
         val ms = presentationTimeUs / 1000
         // Redraw only when the visible texts change or one of them is animating.
-        val newKey = project.texts.filter { ms >= it.startMs && ms < it.endMs }.joinToString {
+        val pictures = project.images.filter { ms >= it.startMs && ms < it.endMs }.joinToString { it.id }
+        val newKey = pictures + "|" + project.texts.filter { ms >= it.startMs && ms < it.endMs }.joinToString {
             val moving = it.anim != TextAnim.NONE && ms - it.startMs < TEXT_ANIM_MS + 50
             if (moving) "${it.id}@$ms" else it.id
         }
         if (newKey != key) {
             key = newKey
             bitmap.eraseColor(Color.TRANSPARENT)
-            drawTexts(Canvas(bitmap), width.toFloat(), height.toFloat(), project, ms, signature)
+            drawLayers(context, Canvas(bitmap), width.toFloat(), height.toFloat(), project, ms, signature)
         }
         return bitmap
     }
@@ -177,29 +179,46 @@ fun buildComposition(context: Context, project: Project, signature: Boolean, opt
         EditedMediaItem.Builder(media).setEffects(Effects(audio, video)).build()
     }
 
-    val sequences = mutableListOf(EditedMediaItemSequence(items))
+    val total = project.durationMs
+    val sequences = mutableListOf(EditedMediaItemSequence.Builder(items).build())
+    fun audioItem(uri: String, fromMs: Long, toMs: Long, processors: List<AudioProcessor>): EditedMediaItem {
+        val media = MediaItem.Builder()
+            .setUri(Uri.parse(uri))
+            .setClippingConfiguration(
+                MediaItem.ClippingConfiguration.Builder().setStartPositionMs(fromMs).setEndPositionMs(toMs).build()
+            )
+            .build()
+        return EditedMediaItem.Builder(media).setRemoveVideo(true).setEffects(Effects(processors, emptyList())).build()
+    }
+
     project.music?.let { uri ->
         // Repeat the track until the video ends, trimming the last copy.
-        val total = project.durationMs
         val length = videoDuration(context, Uri.parse(uri))
-        if (length > 200) {
+        val from = project.musicStartMs.coerceIn(0L, (length - 200).coerceAtLeast(0L))
+        if (length - from > 100) {
             val copies = mutableListOf<EditedMediaItem>()
             var at = 0L
             while (at < total && copies.size < 200) {
-                val part = minOf(length, total - at)
-                val media = MediaItem.Builder()
-                    .setUri(Uri.parse(uri))
-                    .setClippingConfiguration(MediaItem.ClippingConfiguration.Builder().setEndPositionMs(part).build())
-                    .build()
+                val part = minOf(length - from, total - at)
                 val audio = mutableListOf(volumeProcessor(project.musicVolume))
                 if (project.musicFade) audio += FadeProcessor(at, total, 800, 1500)
-                copies += EditedMediaItem.Builder(media).setRemoveVideo(true)
-                    .setEffects(Effects(audio, emptyList()))
-                    .build()
+                copies += audioItem(uri, from, from + part, audio)
                 at += part
             }
-            sequences += EditedMediaItemSequence(copies)
+            sequences += EditedMediaItemSequence.Builder(copies).build()
         }
+    }
+
+    // Each sound effect or voice-over is its own track that starts after a gap.
+    for (sound in project.sounds) {
+        val length = minOf(sound.durationMs, total - sound.startMs)
+        if (length < 50) continue
+        val track = EditedMediaItemSequence.Builder()
+        if (sound.startMs > 0) track.addGap(sound.startMs * 1000)
+        track.addItem(
+            audioItem(sound.uri, sound.trimStartMs, sound.trimStartMs + length, listOf(volumeProcessor(sound.volume)))
+        )
+        sequences += track.build()
     }
 
     // Time-based effects run on the joined timeline.
@@ -223,7 +242,9 @@ fun buildComposition(context: Context, project: Project, signature: Boolean, opt
     if (project.clips.any { it.transition == Transition.FLASH || it.fx == Fx.GLITCH }) {
         overlays += SolidOverlay(Color.WHITE, width, height) { frameAt(project, it).white }
     }
-    if (project.texts.isNotEmpty() || signature) overlays += TextsOverlay(project, signature, width, height)
+    if (project.texts.isNotEmpty() || project.images.isNotEmpty() || signature) {
+        overlays += LayersOverlay(context, project, signature, width, height)
+    }
     if (overlays.isNotEmpty()) timeline += OverlayEffect(ImmutableList.copyOf(overlays))
 
     return Composition.Builder(sequences)
