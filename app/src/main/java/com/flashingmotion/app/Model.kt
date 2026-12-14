@@ -62,6 +62,48 @@ data class Adjust(
     val temperature: Float = 0f
 )
 
+enum class Mask(val label: String) { NONE("بدون"), CIRCLE("دائرة"), SQUARE("مربع"), LINE("خط"), BAND("شريط") }
+
+enum class Blend(val label: String) {
+    NONE("بدون"), NORMAL("عادي"), MULTIPLY("ضرب"), SCREEN("Screen"), OVERLAY("Overlay"), ADD("إضافة")
+}
+
+private val FLAT_CURVE = listOf(0f, 0.25f, 0.5f, 0.75f, 1f)
+val IDENTITY_CURVES: List<Float> = FLAT_CURVE + FLAT_CURVE + FLAT_CURVE + FLAT_CURVE
+val ZERO_HSL: List<Float> = List(18) { 0f }
+
+/** GPU effects of one clip; the default changes nothing. */
+data class Look(
+    val chroma: Boolean = false,
+    val keyColor: Int = 0xFF00C040.toInt(),
+    val similarity: Float = 0.15f,
+    val smoothness: Float = 0.08f,
+    val backColor: Int = 0xFF000000.toInt(),
+    val backImage: String? = null,
+    val mask: Mask = Mask.NONE,
+    val maskSize: Float = 0.8f,
+    val maskFeather: Float = 0.03f,
+    val maskInvert: Boolean = false,
+    val maskX: Float = 0.5f,
+    val maskY: Float = 0.5f,
+    val glow: Float = 0f,
+    val blur: Float = 0f,
+    val blurSideways: Boolean = false,
+    val split: Float = 0f,
+    val vignette: Float = 0f,
+    val blend: Blend = Blend.NONE,
+    val blendImage: String? = null,
+    val blendAmount: Float = 0.7f,
+    /** Five points each for all, red, green and blue. */
+    val curves: List<Float> = IDENTITY_CURVES,
+    /** Hue, saturation and lightness shift for six colour ranges. */
+    val hsl: List<Float> = ZERO_HSL
+) {
+    val active: Boolean
+        get() = chroma || mask != Mask.NONE || glow > 0f || blur > 0f || split > 0f || vignette > 0f ||
+            (blend != Blend.NONE && blendImage != null) || curves != IDENTITY_CURVES || hsl != ZERO_HSL
+}
+
 /** A point of the animation curve. [at] is measured in source time so trimming and splitting keep it in place. */
 data class Keyframe(val at: Long, val scale: Float = 1f, val x: Float = 0f, val y: Float = 0f, val rotation: Float = 0f)
 
@@ -80,7 +122,8 @@ data class Clip(
     val fx: Fx = Fx.NONE,
     val keyframes: List<Keyframe> = emptyList(),
     val fadeInMs: Long = 0,
-    val fadeOutMs: Long = 0
+    val fadeOutMs: Long = 0,
+    val look: Look = Look()
 ) {
     /** Duration on the timeline, after speed. */
     val durationMs: Long get() = ((endMs - startMs) / speed).toLong().coerceAtLeast(1L)
@@ -142,7 +185,9 @@ data class Project(
     /** Where playback of the song begins. */
     val musicStartMs: Long = 0,
     val images: List<ImageItem> = emptyList(),
-    val sounds: List<SoundItem> = emptyList()
+    val sounds: List<SoundItem> = emptyList(),
+    /** Beat positions inside the song, in milliseconds. */
+    val beats: List<Long> = emptyList()
 ) {
     val durationMs: Long get() = clips.sumOf { it.durationMs }
 
@@ -158,7 +203,29 @@ data class Project(
     }
 }
 
+private fun Look.toJson() = JSONObject()
+    .put("chroma", chroma).put("keyColor", keyColor).put("similarity", similarity.toDouble())
+    .put("smoothness", smoothness.toDouble()).put("backColor", backColor).put("backImage", backImage ?: "")
+    .put("mask", mask.name).put("maskSize", maskSize.toDouble()).put("maskFeather", maskFeather.toDouble())
+    .put("maskInvert", maskInvert).put("maskX", maskX.toDouble()).put("maskY", maskY.toDouble())
+    .put("glow", glow.toDouble()).put("blur", blur.toDouble()).put("blurSideways", blurSideways)
+    .put("split", split.toDouble()).put("vignette", vignette.toDouble()).put("blend", blend.name)
+    .put("blendImage", blendImage ?: "").put("blendAmount", blendAmount.toDouble())
+    .put("curves", JSONArray(curves.map { it.toDouble() })).put("hsl", JSONArray(hsl.map { it.toDouble() }))
+
+private fun JSONArray.floats(): List<Float> = (0 until length()).map { getDouble(it).toFloat() }
+
+private fun lookFrom(o: JSONObject?): Look = if (o == null) Look() else Look(
+    o.optBoolean("chroma"), o.optInt("keyColor"), o.float("similarity"), o.float("smoothness"), o.optInt("backColor"),
+    o.optString("backImage").ifEmpty { null }, Mask.valueOf(o.getString("mask")), o.float("maskSize"),
+    o.float("maskFeather"), o.optBoolean("maskInvert"), o.float("maskX"), o.float("maskY"), o.float("glow"),
+    o.float("blur"), o.optBoolean("blurSideways"), o.float("split"), o.float("vignette"),
+    Blend.valueOf(o.getString("blend")), o.optString("blendImage").ifEmpty { null }, o.float("blendAmount"),
+    o.getJSONArray("curves").floats(), o.getJSONArray("hsl").floats()
+)
+
 private fun Clip.toJson() = JSONObject()
+    .put("look", look.toJson())
     .put("id", id).put("uri", uri).put("source", sourceMs).put("start", startMs).put("end", endMs)
     .put("speed", speed.toDouble()).put("volume", volume.toDouble()).put("filter", filter.name)
     .put("brightness", adjust.brightness.toDouble()).put("contrast", adjust.contrast.toDouble())
@@ -187,7 +254,8 @@ private fun clipFrom(o: JSONObject) = Clip(
     keyframes = (o.optJSONArray("keyframes") ?: JSONArray()).mapObjects {
         Keyframe(it.getLong("at"), it.float("scale", 1f), it.float("x"), it.float("y"), it.float("rotation"))
     },
-    fadeInMs = o.optLong("fadeIn"), fadeOutMs = o.optLong("fadeOut")
+    fadeInMs = o.optLong("fadeIn"), fadeOutMs = o.optLong("fadeOut"),
+    look = lookFrom(o.optJSONObject("look"))
 )
 
 private fun TextItem.toJson() = JSONObject()
@@ -235,7 +303,8 @@ class Store(private val context: Context) {
             o.getJSONArray("clips").mapObjects(::clipFrom), o.getJSONArray("texts").mapObjects(::textFrom),
             o.optString("music").ifEmpty { null }, o.optDouble("musicVolume", 0.8).toFloat(), o.optBoolean("musicFade", true), o.optLong("musicStart"),
             (o.optJSONArray("images") ?: JSONArray()).mapObjects(::imageFrom),
-            (o.optJSONArray("sounds") ?: JSONArray()).mapObjects(::soundFrom)
+            (o.optJSONArray("sounds") ?: JSONArray()).mapObjects(::soundFrom),
+            (o.optJSONArray("beats") ?: JSONArray()).let { a -> (0 until a.length()).map { a.getLong(it) } }
         )
     }
 
@@ -244,7 +313,7 @@ class Store(private val context: Context) {
             .put("id", p.id).put("name", p.name).put("updated", System.currentTimeMillis()).put("ratio", p.ratio.name)
             .put("clips", JSONArray(p.clips.map { it.toJson() })).put("texts", JSONArray(p.texts.map { it.toJson() }))
             .put("music", p.music ?: "").put("musicVolume", p.musicVolume.toDouble()).put("musicFade", p.musicFade).put("musicStart", p.musicStartMs)
-            .put("images", JSONArray(p.images.map { it.toJson() })).put("sounds", JSONArray(p.sounds.map { it.toJson() }))
+            .put("beats", JSONArray(p.beats)).put("images", JSONArray(p.images.map { it.toJson() })).put("sounds", JSONArray(p.sounds.map { it.toJson() }))
         val tmp = File(dir, "${p.id}.tmp")
         tmp.writeText(o.toString())
         tmp.renameTo(File(dir, "${p.id}.json"))

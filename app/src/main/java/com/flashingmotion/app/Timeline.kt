@@ -5,7 +5,9 @@ import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.LruCache
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -95,7 +97,8 @@ fun Timeline(
     onSelectSound: (String) -> Unit,
     onMoveSound: (SoundItem) -> Unit,
     onMusic: () -> Unit,
-    onAdd: () -> Unit
+    onAdd: () -> Unit,
+    beats: List<Long>
 ) {
     val scroll = rememberScrollState()
     val pxPerMs = with(LocalDensity.current) { dpPerSecond.dp.toPx() } / 1000f
@@ -175,6 +178,15 @@ fun Timeline(
                                 .clickable(onClick = onMusic),
                             contentAlignment = Alignment.CenterStart
                         ) {
+                            if (beats.isNotEmpty()) {
+                                val duration = project.durationMs
+                                Canvas(Modifier.fillMaxSize()) {
+                                    beats.forEach {
+                                        val x = size.width * it / duration
+                                        drawLine(Color(0xFFFFE14D), Offset(x, size.height * 0.45f), Offset(x, size.height), 3f)
+                                    }
+                                }
+                            }
                             Text(
                                 if (project.music == null) "♫ + موسيقى" else "♫ موسيقى",
                                 Modifier.padding(horizontal = 8.dp), fontSize = 11.sp, color = Color.LightGray, maxLines = 1

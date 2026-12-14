@@ -176,6 +176,7 @@ fun buildComposition(context: Context, project: Project, signature: Boolean, opt
         video += FrameDropEffect.createDefaultFrameDropEffect(options.fps.toFloat())
         video += presentation
         if (clip.filter != Filter.NONE || clip.adjust != Adjust()) video += rgbEffect(colorMatrix(clip))
+        if (clip.look.active) video += LookEffect(context, clip.look)
         EditedMediaItem.Builder(media).setEffects(Effects(audio, video)).build()
     }
 

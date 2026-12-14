@@ -8,7 +8,9 @@ import android.content.pm.PackageManager
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
+import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.view.LayoutInflater
 import android.view.View
 import androidx.activity.compose.BackHandler
@@ -56,7 +58,7 @@ private fun mediaItem(clip: Clip) = MediaItem.Builder()
     )
     .build()
 
-private enum class Panel { NONE, EDIT, SPEED, MOTION, TRANSITION, COLOR, AUDIO, TEXT, LAYERS, RATIO }
+private enum class Panel { NONE, EDIT, SPEED, MOTION, TRANSITION, COLOR, AUDIO, TEXT, LAYERS, LOOK, RATIO }
 
 private val SPEED_CURVES = listOf(
     "بطل" to listOf(2f, 1.25f, 0.5f, 0.5f, 1.25f, 2f),
@@ -89,6 +91,8 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
     var soundId by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf<String?>(null) }
     var recordingFrom by remember { mutableStateOf<Long?>(null) }
+    var colorTab by remember { mutableIntStateOf(0) }
+    var beatStep by remember { mutableIntStateOf(2) }
     var showExport by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf<Int?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -112,6 +116,11 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
     val selected = shown.indexAt(position)
     val clip = shown.clips.getOrNull(selected)
     val text = shown.texts.firstOrNull { it.id == textId }
+
+    val songLength by produceState(0L, project.music) {
+        value = project.music?.let { withContext(Dispatchers.IO) { videoDuration(context, Uri.parse(it)) } } ?: 0L
+    }
+    val beatTimes = remember(shown, songLength) { shown.timelineBeats(songLength) }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -341,7 +350,7 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
     val pickMusic = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             take(uri)
-            change(project.copy(music = uri.toString()))
+            change(project.copy(music = uri.toString(), musicStartMs = 0, beats = emptyList()))
         }
     }
 
@@ -357,6 +366,38 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
         if (uri != null) {
             take(uri)
             addSound(uri, "♪ صوت", position)
+        }
+    }
+
+    fun setLook(change: (Look) -> Look) {
+        val c = project.clips.getOrNull(project.indexAt(position)) ?: return
+        update(c.copy(look = change(c.look)))
+    }
+    val pickBackground = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            take(uri)
+            setLook { it.copy(backImage = uri.toString()) }
+        }
+    }
+    val pickBlend = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            take(uri)
+            setLook { it.copy(blendImage = uri.toString(), blend = if (it.blend == Blend.NONE) Blend.SCREEN else it.blend) }
+        }
+    }
+    fun pickKeyColor() {
+        val c = project.clips.getOrNull(project.indexAt(position)) ?: return
+        val at = c.startMs + ((position - project.startOf(project.indexAt(position))) * c.speed).toLong()
+        scope.launch {
+            val color = withContext(Dispatchers.IO) {
+                val r = MediaMetadataRetriever()
+                runCatching {
+                    r.setDataSource(context, Uri.parse(c.uri))
+                    val frame = r.getFrameAtTime(at * 1000, MediaMetadataRetriever.OPTION_CLOSEST)!!
+                    frame.getPixel(frame.width / 20, frame.height / 20)
+                }.also { r.release() }.getOrNull()
+            }
+            if (color != null) setLook { it.copy(keyColor = color, chroma = true) }
         }
     }
 
@@ -522,7 +563,8 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
             },
             onMoveSound = { updateSound(it) },
             onMusic = { panel = Panel.AUDIO },
-            onAdd = { pickVideos.launch(arrayOf("video/*")) }
+            onAdd = { pickVideos.launch(arrayOf("video/*")) },
+            beats = beatTimes
         )
 
         if (panel != Panel.NONE) {
@@ -599,6 +641,17 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
                     }
 
                     Panel.COLOR -> clip?.let { c ->
+                        val tabs = listOf("أساسي", "HSL", "Curves")
+                        Chips(tabs.indices.toList(), colorTab, { tabs[it] }) { colorTab = it }
+                        if (colorTab == 1) HslPanel(c.look, { draftClip = c.copy(look = it) }, { update(c.copy(look = it)) }) { commitClip() }
+                        if (colorTab == 2) CurvesPanel(c.look, { draftClip = c.copy(look = it) }, { update(c.copy(look = it)) }) { commitClip() }
+                        if (colorTab != 0) {
+                            TextButton({
+                                change(project.copy(clips = project.clips.map {
+                                    it.copy(look = it.look.copy(curves = c.look.curves, hsl = c.look.hsl))
+                                }))
+                            }) { Text("تطبيق على الكل") }
+                        } else {
                         Chips(Filter.entries, c.filter, { it.label }) { update(c.copy(filter = it)) }
                         val a = c.adjust
                         Knob("السطوع", a.brightness, -1f..1f, { draftClip = c.copy(adjust = a.copy(brightness = it)) }) { commitClip() }
@@ -610,6 +663,7 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
                             TextButton({
                                 change(project.copy(clips = project.clips.map { it.copy(filter = c.filter, adjust = c.adjust) }))
                             }) { Text("تطبيق على الكل") }
+                        }
                         }
                     }
 
@@ -661,18 +715,36 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button({ pickMusic.launch(arrayOf("audio/*")) }) { Text("ملف صوتي") }
                             OutlinedButton({ pickMusic.launch(arrayOf("video/*")) }) { Text("استخراج من فيديو") }
-                            if (project.music != null) TextButton({ change(project.copy(music = null, musicStartMs = 0)) }) { Text("إزالة") }
+                            if (project.music != null) TextButton({ change(project.copy(music = null, musicStartMs = 0, beats = emptyList())) }) { Text("إزالة") }
                         }
                         if (project.music != null) {
                             var level by remember(project.musicVolume) { mutableFloatStateOf(project.musicVolume) }
                             Knob("المستوى", level, 0f..1f, { level = it }) { change(project.copy(musicVolume = level)) }
-                            val songLength by produceState(0L, project.music) {
-                                value = withContext(Dispatchers.IO) { videoDuration(context, Uri.parse(project.music)) }
-                            }
                             if (songLength > 1000) {
                                 var from by remember(project.musicStartMs) { mutableFloatStateOf(project.musicStartMs / 1000f) }
                                 Knob("تبدأ من (ث)", from, 0f..(songLength - 500) / 1000f, { from = it }) {
                                     change(project.copy(musicStartMs = (from * 1000).toLong()))
+                                }
+                            }
+                            Text("Beat Sync", fontSize = 12.sp, color = Color.Gray)
+                            OutlinedButton({
+                                val song = project.music ?: return@OutlinedButton
+                                player.pause()
+                                busy = "جارٍ تحليل الإيقاع…"
+                                scope.launch {
+                                    val found = withContext(Dispatchers.IO) { runCatching { detectBeats(context, song) } }
+                                    busy = null
+                                    val beats = found.getOrDefault(emptyList())
+                                    if (beats.isEmpty()) message = "لم أعثر على إيقاع واضح في هذا الملف"
+                                    else change(project.copy(beats = beats))
+                                }
+                            }) { Text(if (project.beats.isEmpty()) "كشف الإيقاع" else "الإيقاعات: ${beatTimes.size} • إعادة الكشف") }
+                            if (beatTimes.isNotEmpty()) {
+                                Chips(listOf(1, 2, 4, 8), beatStep, { "كل $it" }) { beatStep = it }
+                                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button({ change(project.cutToBeats(beatTimes, beatStep)) }) { Text("قص المقاطع على الإيقاع") }
+                                    Button({ change(project.splitOnBeats(beatTimes, beatStep, Transition.FLASH)) }) { Text("⚡ فلاش") }
+                                    Button({ change(project.splitOnBeats(beatTimes, beatStep, Transition.ZOOM)) }) { Text("◎ زوم") }
                                 }
                             }
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -734,6 +806,24 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
                         }
                     }
 
+                    Panel.LOOK -> clip?.let { c ->
+                        if (Build.VERSION.SDK_INT < 33) {
+                            Text("المعاينة الحية لهذه المؤثرات تحتاج أندرويد 13، لكنها تظهر في التصدير.", fontSize = 12.sp, color = Color.Gray)
+                        }
+                        EffectsPanel(
+                            c.look,
+                            live = { draftClip = c.copy(look = it) },
+                            set = { update(c.copy(look = it)) },
+                            done = { commitClip() },
+                            onPickKey = { pickKeyColor() },
+                            onPickBackground = { pickBackground.launch(arrayOf("image/*")) },
+                            onPickBlend = { pickBlend.launch(arrayOf("image/*")) }
+                        )
+                        TextButton({
+                            change(project.copy(clips = project.clips.map { it.copy(look = c.look) }))
+                        }) { Text("تطبيق كل المؤثرات على كل المقاطع") }
+                    }
+
                     Panel.RATIO -> Chips(Ratio.entries, project.ratio, { it.label }) { change(project.copy(ratio = it)) }
                     Panel.NONE -> Unit
                 }
@@ -751,6 +841,7 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
             Tool(Icons.Filled.Animation, "الحركة", has, panel == Panel.MOTION) { open(Panel.MOTION) }
             Tool(Icons.Filled.SwapHoriz, "انتقالات", has, panel == Panel.TRANSITION) { open(Panel.TRANSITION) }
             Tool(Icons.Filled.Palette, "الألوان", has, panel == Panel.COLOR) { open(Panel.COLOR) }
+            Tool(Icons.Filled.AutoFixHigh, "مؤثرات", has, panel == Panel.LOOK) { open(Panel.LOOK) }
             Tool(Icons.Filled.MusicNote, "الصوت", has, panel == Panel.AUDIO) { open(Panel.AUDIO) }
             Tool(Icons.Filled.TextFields, "النص", has, panel == Panel.TEXT) { open(Panel.TEXT) }
             Tool(Icons.Filled.Image, "صور", has, panel == Panel.LAYERS) { open(Panel.LAYERS) }
@@ -816,6 +907,7 @@ private fun Preview(player: ExoPlayer, project: Project, position: Long, signatu
     val ratio = project.ratio.width.toFloat() / project.ratio.height
     val clip = project.clips.getOrNull(project.indexAt(position))
     val frame = frameAt(project, position)
+    val looks = remember { if (Build.VERSION.SDK_INT >= 33) LookPreview(context) else null }
     Box(Modifier.aspectRatio(ratio).clipToBounds().background(Color.Black)) {
         if (project.clips.isEmpty()) {
             Text("أضف فيديو بزر +", Modifier.align(Alignment.Center), color = Color.Gray)
@@ -836,6 +928,7 @@ private fun Preview(player: ExoPlayer, project: Project, position: Long, signatu
                     surface.rotation = frame.rotation
                     surface.translationX = frame.x * playerView.width
                     surface.translationY = frame.y * playerView.height
+                    if (Build.VERSION.SDK_INT >= 33) looks?.apply(surface, playerView, clip?.look)
                 },
                 modifier = Modifier.fillMaxSize()
             )
