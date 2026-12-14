@@ -1,0 +1,191 @@
+package com.flashingmotion.app
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+fun newId(): String = UUID.randomUUID().toString()
+
+/** Colour filter shared by the preview and the export, so both look the same. */
+enum class Filter(val label: String, val saturation: Float, val contrast: Float, val r: Float, val g: Float, val b: Float) {
+    NONE("الأصلي", 1f, 1f, 1f, 1f, 1f),
+    FLASH("فلاش", 1.35f, 1.18f, 1.04f, 1.0f, 1.08f),
+    WARM("دافئ", 1.1f, 1.05f, 1.12f, 1.02f, 0.88f),
+    COOL("بارد", 1.05f, 1.05f, 0.9f, 1.0f, 1.15f),
+    CINEMA("سينما", 0.8f, 1.22f, 1.05f, 0.98f, 0.95f),
+    MONO("أبيض وأسود", 0f, 1.15f, 1f, 1f, 1f);
+
+    /** Row-major 4x5 matrix with offsets in the 0..1 range. */
+    fun matrix(): FloatArray {
+        val lr = 0.2126f
+        val lg = 0.7152f
+        val lb = 0.0722f
+        val s = saturation
+        val offset = (1f - contrast) / 2f
+        fun row(gain: Float, a: Float, b2: Float, c: Float) =
+            floatArrayOf(a * contrast * gain, b2 * contrast * gain, c * contrast * gain, 0f, offset)
+        return row(r, lr * (1 - s) + s, lg * (1 - s), lb * (1 - s)) +
+            row(g, lr * (1 - s), lg * (1 - s) + s, lb * (1 - s)) +
+            row(b, lr * (1 - s), lg * (1 - s), lb * (1 - s) + s) +
+            floatArrayOf(0f, 0f, 0f, 1f, 0f)
+    }
+}
+
+enum class Ratio(val label: String, val width: Int, val height: Int) {
+    VERTICAL("9:16", 1080, 1920),
+    WIDE("16:9", 1920, 1080),
+    SQUARE("1:1", 1080, 1080),
+    PORTRAIT("4:5", 1080, 1350)
+}
+
+data class Clip(
+    val id: String = newId(),
+    val uri: String,
+    val sourceMs: Long,
+    val startMs: Long,
+    val endMs: Long,
+    val speed: Float = 1f,
+    val volume: Float = 1f,
+    val filter: Filter = Filter.NONE,
+    /** White flash at the start of the clip. */
+    val flash: Boolean = false,
+    /** Quick zoom "punch" at the start of the clip. */
+    val punch: Boolean = false
+) {
+    /** Duration on the timeline, after speed. */
+    val durationMs: Long get() = ((endMs - startMs) / speed).toLong().coerceAtLeast(1L)
+}
+
+data class TextItem(
+    val id: String = newId(),
+    val text: String,
+    val startMs: Long,
+    val endMs: Long,
+    /** Vertical position, 0 = top, 1 = bottom. */
+    val y: Float = 0.75f,
+    /** Text size as a fraction of the frame width. */
+    val size: Float = 0.08f,
+    val color: Int = -1
+)
+
+data class Project(
+    val id: String = newId(),
+    val name: String,
+    val updated: Long = System.currentTimeMillis(),
+    val ratio: Ratio = Ratio.VERTICAL,
+    val clips: List<Clip> = emptyList(),
+    val texts: List<TextItem> = emptyList(),
+    val music: String? = null,
+    val musicVolume: Float = 0.8f
+) {
+    val durationMs: Long get() = clips.sumOf { it.durationMs }
+
+    fun startOf(index: Int): Long = clips.take(index).sumOf { it.durationMs }
+
+    fun indexAt(ms: Long): Int {
+        var end = 0L
+        clips.forEachIndexed { i, c ->
+            end += c.durationMs
+            if (ms < end) return i
+        }
+        return clips.lastIndex
+    }
+}
+
+private fun Clip.toJson() = JSONObject()
+    .put("id", id).put("uri", uri).put("source", sourceMs).put("start", startMs).put("end", endMs)
+    .put("speed", speed.toDouble()).put("volume", volume.toDouble()).put("filter", filter.name)
+    .put("flash", flash).put("punch", punch)
+
+private fun clipFrom(o: JSONObject) = Clip(
+    o.getString("id"), o.getString("uri"), o.getLong("source"), o.getLong("start"), o.getLong("end"),
+    o.getDouble("speed").toFloat(), o.getDouble("volume").toFloat(), Filter.valueOf(o.getString("filter")),
+    o.optBoolean("flash"), o.optBoolean("punch")
+)
+
+private fun TextItem.toJson() = JSONObject()
+    .put("id", id).put("text", text).put("start", startMs).put("end", endMs)
+    .put("y", y.toDouble()).put("size", size.toDouble()).put("color", color)
+
+private fun textFrom(o: JSONObject) = TextItem(
+    o.getString("id"), o.getString("text"), o.getLong("start"), o.getLong("end"),
+    o.getDouble("y").toFloat(), o.getDouble("size").toFloat(), o.getInt("color")
+)
+
+private fun <T> JSONArray.mapObjects(f: (JSONObject) -> T): List<T> = (0 until length()).map { f(getJSONObject(it)) }
+
+class Store(private val context: Context) {
+    private val dir = File(context.filesDir, "projects").apply { mkdirs() }
+
+    fun list(): List<Project> = dir.listFiles { f -> f.extension == "json" }.orEmpty()
+        .mapNotNull { runCatching { read(it) }.getOrNull() }
+        .sortedByDescending { it.updated }
+
+    private fun read(file: File): Project {
+        val o = JSONObject(file.readText())
+        return Project(
+            o.getString("id"), o.getString("name"), o.getLong("updated"), Ratio.valueOf(o.getString("ratio")),
+            o.getJSONArray("clips").mapObjects(::clipFrom), o.getJSONArray("texts").mapObjects(::textFrom),
+            o.optString("music").ifEmpty { null }, o.optDouble("musicVolume", 0.8).toFloat()
+        )
+    }
+
+    fun save(p: Project) {
+        val o = JSONObject()
+            .put("id", p.id).put("name", p.name).put("updated", System.currentTimeMillis()).put("ratio", p.ratio.name)
+            .put("clips", JSONArray(p.clips.map { it.toJson() })).put("texts", JSONArray(p.texts.map { it.toJson() }))
+            .put("music", p.music ?: "").put("musicVolume", p.musicVolume.toDouble())
+        val tmp = File(dir, "${p.id}.tmp")
+        tmp.writeText(o.toString())
+        tmp.renameTo(File(dir, "${p.id}.json"))
+    }
+
+    fun delete(p: Project) {
+        File(dir, "${p.id}.json").delete()
+    }
+}
+
+class AppSettings(private val context: Context) {
+    private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+    var darkIcon: Boolean
+        get() = prefs.getBoolean("darkIcon", false)
+        set(value) {
+            prefs.edit().putBoolean("darkIcon", value).apply()
+            fun toggle(name: String, on: Boolean) = context.packageManager.setComponentEnabledSetting(
+                ComponentName(context.packageName, "${context.packageName}.$name"),
+                if (on) PackageManager.COMPONENT_ENABLED_STATE_ENABLED else PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                PackageManager.DONT_KILL_APP
+            )
+            // Enable the new alias first so the launcher always has one entry.
+            toggle(if (value) "IconDark" else "IconLight", true)
+            toggle(if (value) "IconLight" else "IconDark", false)
+        }
+
+    /** Whether exported videos carry the app signature. */
+    var signature: Boolean
+        get() = prefs.getBoolean("signature", true)
+        set(value) = prefs.edit().putBoolean("signature", value).apply()
+
+    var welcomed: Boolean
+        get() = prefs.getBoolean("welcomed", false)
+        set(value) = prefs.edit().putBoolean("welcomed", value).apply()
+}
+
+fun videoDuration(context: Context, uri: Uri): Long {
+    val r = MediaMetadataRetriever()
+    return try {
+        r.setDataSource(context, uri)
+        r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0L
+    } catch (e: Exception) {
+        0L
+    } finally {
+        r.release()
+    }
+}
