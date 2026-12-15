@@ -260,4 +260,49 @@ class DeviceTest {
         instrumentation.runOnMainSync { ready = LookPreview(context).ready }
         assertTrue("AGSL shader did not compile", ready)
     }
+
+    @Test
+    fun clipsWithRealSoundWork() {
+        val source = export(project(clip(red, 3000)).copy(music = tone().toString()))
+        val withSound = Clip(uri = source.toString(), sourceMs = duration(source), startMs = 0, endMs = 3000)
+        assertTrue("source has sound", hasAudio(source))
+        val p = project(
+            withSound.copy(speed = 2f, volume = 0.5f, fadeInMs = 300, fadeOutMs = 300),
+            clip(blue, 1000), withSound.copy(id = newId(), startMs = 500, endMs = 2500)
+        )
+        val out = export(p)
+        assertTrue("sound kept", hasAudio(out))
+        assertTrue("duration ${duration(out)} vs ${p.durationMs}", abs(duration(out) - p.durationMs) < 500)
+        val steady = stabilize(context, withSound) {}
+        assertTrue("stabilize keeps sound", hasAudio(steady))
+        val (samples, _) = decodeMono(context, source.toString(), 0, 2000)
+        assertTrue("decoded ${samples.size}", samples.size > 10000)
+    }
+
+    @Test
+    fun exports4k() {
+        val started = System.currentTimeMillis()
+        val out = export(project(clip(red, 1500), clip(blue, 1500).copy(transition = Transition.ZOOM_BIG)).copy(ratio = Ratio.WIDE),
+            options = ExportOptions(2160, 30, 1))
+        Log.i("DeviceTest", "4K export took ${System.currentTimeMillis() - started} ms")
+        val r = MediaMetadataRetriever()
+        r.setDataSource(context, out)
+        val width = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)!!.toInt()
+        val height = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)!!.toInt()
+        r.release()
+        assertTrue("size ${width}x$height", width == 3840 && height == 2160)
+    }
+
+    @Test
+    fun iconCanBeSwitched() {
+        val settings = AppSettings(context)
+        fun enabled(alias: String) = context.packageManager.getComponentEnabledSetting(
+            android.content.ComponentName(context.packageName, "${context.packageName}.$alias")
+        )
+        settings.darkIcon = true
+        assertEquals(android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED, enabled("IconDark"))
+        assertEquals(android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED, enabled("IconLight"))
+        settings.darkIcon = false
+        assertEquals(android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED, enabled("IconLight"))
+    }
 }

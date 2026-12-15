@@ -50,10 +50,11 @@ class UiTest {
     private fun tool(label: String) {
         var button = device.wait(Until.findObject(By.text(label)), 1500)
         var tries = 0
-        while (button == null && tries < 6) {
-            val y = device.displayHeight - 130
-            val (from, to) = if (tries < 3) 100 to device.displayWidth - 100 else device.displayWidth - 100 to 100
-            device.swipe(from, y, to, y, 20)
+        while (button == null && tries < 8) {
+            // Swipe along the toolbar itself, wherever it is on this screen.
+            val y = device.findObject(By.text("تعديل"))?.visibleCenter?.y ?: (device.displayHeight - 200)
+            val (from, to) = if (tries < 4) 150 to device.displayWidth - 150 else device.displayWidth - 150 to 150
+            device.swipe(from, y, to, y, 25)
             button = device.wait(Until.findObject(By.text(label)), 800)
             tries++
         }
@@ -100,6 +101,15 @@ class UiTest {
             tool(label)
             shot("%02d-panel".format(i + 5))
         }
+        device.pressBack()
+
+        // The + between two clips opens the transitions.
+        device.findObject(By.text("+"))?.click()
+        Thread.sleep(500)
+        device.findObject(By.text("زوم مكبر"))?.click()
+        Thread.sleep(1500)
+        alive("transition")
+        shot("19-transition")
         device.pressBack()
 
         device.findObject(By.text("تصدير")).click()

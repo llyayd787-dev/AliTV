@@ -37,7 +37,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -132,6 +134,14 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
     val beatTimes = remember(shown, songLength) { shown.timelineBeats(songLength) }
 
     DisposableEffect(Unit) {
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                // Usually a clip whose file was moved or deleted.
+                message = "تعذر تشغيل أحد المقاطع. ربما نُقل الملف أو حُذف"
+                player.prepare()
+            }
+        }
+        player.addListener(listener)
         onDispose {
             player.release()
             musicPlayer.release()
@@ -700,7 +710,10 @@ fun Editor(initial: Project, store: Store, settings: AppSettings, onClose: () ->
             IconButton({ if (player.playWhenReady) player.pause() else player.play() }) {
                 Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, "تشغيل")
             }
-            Text("${formatTime(position)} / ${formatTime(shown.durationMs)}", Modifier.weight(1f), fontSize = 12.sp)
+            // Times always read left to right.
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Text("${formatTime(position)} / ${formatTime(shown.durationMs)}", Modifier.weight(1f), fontSize = 12.sp)
+            }
             if (recordingFrom != null) {
                 Button({ stopRecording() }, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE5383B))) {
                     Text("■ إيقاف التسجيل")
