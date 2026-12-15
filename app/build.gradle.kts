@@ -14,6 +14,7 @@ android {
         versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
         versionName = "0.1.$versionCode"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     signingConfigs {
         if (keystorePath != null) create("release") {
@@ -24,6 +25,8 @@ android {
         }
     }
     buildTypes {
+        // The test emulator is x86.
+        debug { ndk { abiFilters += "x86_64" } }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -43,6 +46,9 @@ dependencies {
     val media3 = "1.5.1"
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test.uiautomator:uiautomator:2.3.0")
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")

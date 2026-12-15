@@ -329,6 +329,9 @@ class LookPreview(private val context: Context) {
         runCatching { RuntimeShader(AGSL_HEAD + UNIFORMS + BODY + AGSL_MAIN) }.getOrNull()
     private var cache: Pair<String, Pair<Bitmap, Bitmap>>? = null
 
+    /** False when this phone could not compile the preview shader. */
+    val ready: Boolean get() = shader != null
+
     /** [frame] is the visible preview; [surface] may be larger than it and cropped. */
     fun apply(surface: View, frame: View, look: Look?) {
         val s = shader
