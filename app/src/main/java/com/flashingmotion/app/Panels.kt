@@ -82,11 +82,15 @@ fun ExportDialog(project: Project, onDismiss: () -> Unit, onExport: (ExportOptio
         text = {
             Column {
                 Text("الدقة")
-                Chips(listOf(720, 1080, 1440, 2160), options.shortSide, {
+                val sizes = remember(project.ratio, options.fps) { supportedShortSides(project.ratio, options.fps) }
+                Chips(sizes, options.shortSide, {
                     when (it) { 1440 -> "2K"; 2160 -> "4K"; else -> "${it}p" }
                 }) { options = options.copy(shortSide = it) }
                 Text("الإطارات (لا تتجاوز المصدر)")
-                Chips(listOf(24, 30, 60), options.fps, { "$it" }) { options = options.copy(fps = it) }
+                Chips(listOf(24, 30, 60), options.fps, { "$it" }) {
+                    val keep = options.shortSide.takeIf { side -> side in supportedShortSides(project.ratio, it) } ?: 1080
+                    options = options.copy(fps = it, shortSide = keep)
+                }
                 Text("الجودة")
                 Chips(listOf(0, 1, 2), options.quality, { listOf("اقتصادية", "عالية", "قصوى")[it] }) {
                     options = options.copy(quality = it)

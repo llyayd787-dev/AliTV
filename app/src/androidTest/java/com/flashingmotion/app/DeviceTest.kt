@@ -281,6 +281,10 @@ class DeviceTest {
 
     @Test
     fun exports4k() {
+        val sizes = supportedShortSides(Ratio.WIDE, 30)
+        Log.i("DeviceTest", "supported sizes on this device: $sizes")
+        // Phones that cannot encode 4K simply do not offer it, so only a supported size must work.
+        if (2160 !in sizes) return
         val started = System.currentTimeMillis()
         val out = export(project(clip(red, 1500), clip(blue, 1500).copy(transition = Transition.ZOOM_BIG)).copy(ratio = Ratio.WIDE),
             options = ExportOptions(2160, 30, 1))

@@ -52,7 +52,7 @@ class UiTest {
         var tries = 0
         while (button == null && tries < 8) {
             // Swipe along the toolbar itself, wherever it is on this screen.
-            val y = device.findObject(By.text("تعديل"))?.visibleCenter?.y ?: (device.displayHeight - 200)
+            val y = runCatching { device.findObject(By.text("تعديل"))?.visibleCenter?.y }.getOrNull() ?: (device.displayHeight - 200)
             val (from, to) = if (tries < 4) 150 to device.displayWidth - 150 else device.displayWidth - 150 to 150
             device.swipe(from, y, to, y, 25)
             button = device.wait(Until.findObject(By.text(label)), 800)

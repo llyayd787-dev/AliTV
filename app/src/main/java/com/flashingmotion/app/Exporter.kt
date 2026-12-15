@@ -59,6 +59,19 @@ data class ExportOptions(val shortSide: Int = 1080, val fps: Int = 30, val quali
     }
 }
 
+/** Resolutions (short side) this phone's H.264 encoder can really produce for [ratio] at [fps]. */
+fun supportedShortSides(ratio: Ratio, fps: Int): List<Int> {
+    val capabilities = runCatching {
+        android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos
+            .filter { it.isEncoder && it.supportedTypes.any { t -> t.equals("video/avc", true) } }
+            .map { it.getCapabilitiesForType("video/avc").videoCapabilities }
+    }.getOrNull().orEmpty()
+    return listOf(720, 1080, 1440, 2160).filter { side ->
+        val (w, h) = ExportOptions(side, fps).size(ratio)
+        side <= 1080 || capabilities.any { it.isSizeSupported(w, h) && it.supportedFrameRates.contains(fps) }
+    }
+}
+
 private fun volumeProcessor(volume: Float): AudioProcessor = ChannelMixingAudioProcessor().apply {
     // Always output stereo so clips with different channel counts can be joined.
     putChannelMixingMatrix(ChannelMixingMatrix(1, 2, floatArrayOf(volume, volume)))
